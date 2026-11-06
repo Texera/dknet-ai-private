@@ -48,7 +48,10 @@ import scala.util.Try
   *
   * @param dao OperatorPortCacheDao for database access
   */
-class OperatorPortCacheService(dao: OperatorPortCacheDao) extends LazyLogging {
+class OperatorPortCacheService(
+    dao: OperatorPortCacheDao,
+    resultHasLargeBinary: URI => Boolean = OperatorPortCacheService.storedResultHasLargeBinary
+) extends LazyLogging {
   private val context = SqlServer.getInstance().createDSLContext()
 
   /**
@@ -61,27 +64,6 @@ class OperatorPortCacheService(dao: OperatorPortCacheDao) extends LazyLogging {
       deletedRows: Int,
       deletedResultUris: Set[URI]
   )
-
-  /**
-    * True if the given output port's schema declares a LARGE_BINARY attribute.
-    *
-    * A LARGE_BINARY value is an S3 reference scoped to the producing execution
-    * (objects/{executionId}/...); the cache stores only that reference, not the
-    * bytes. Caching such a port would let the reference outlive the execution that
-    * owns the bytes (via cross-execution reuse), producing dangling references once
-    * the producing execution's resources are cleaned up. These ports are excluded
-    * from caching entirely and their outputs are recomputed instead.
-    */
-  private def outputHasLargeBinary(
-      physicalPlan: PhysicalPlan,
-      portId: GlobalPortIdentity
-  ): Boolean =
-    physicalPlan
-      .getOperator(portId.opId)
-      .outputPorts
-      .get(portId.portId)
-      .flatMap { case (_, _, schemaEither) => schemaEither.toOption }
-      .exists(_.getAttributes.exists(_.getType == AttributeType.LARGE_BINARY))
 
   /**
     * Lookup cached outputs for all materializable ports in the physical plan.
@@ -102,7 +84,6 @@ class OperatorPortCacheService(dao: OperatorPortCacheDao) extends LazyLogging {
   ): Map[GlobalPortIdentity, CachedOutput] = {
     physicalPlan.operators
       .flatMap(op => op.outputPorts.keys.map(pid => GlobalPortIdentity(op.id, pid)))
-      .filterNot(gpid => outputHasLargeBinary(physicalPlan, gpid))
       .flatMap { gpid =>
         val fingerprint = FingerprintUtil.computeSubdagFingerprint(physicalPlan, gpid)
         dao.get(workflowId.id, gpid.serializeAsString, fingerprint.subdagHash).map { record =>
@@ -140,14 +121,6 @@ class OperatorPortCacheService(dao: OperatorPortCacheDao) extends LazyLogging {
       resultUri: URI,
       tupleCount: Option[Long]
   ): Unit = {
-    if (outputHasLargeBinary(physicalPlan, portId)) {
-      logger.info(
-        s"Skipping result cache for port $portId: output schema contains a LARGE_BINARY " +
-          "attribute, whose bytes are execution-scoped and not safely cacheable."
-      )
-      return
-    }
-
     val fingerprint = FingerprintUtil.computeSubdagFingerprint(physicalPlan, portId)
 
     dao.upsert(
@@ -206,15 +179,64 @@ class OperatorPortCacheService(dao: OperatorPortCacheDao) extends LazyLogging {
       executionIds: Seq[ExecutionIdentity]
   ): SourceExecutionInvalidationResult = {
     val sourceExecutionIds = executionIds.map(_.id)
+    // Resolved before anything is deleted: callers remove the execution rows afterwards.
+    val dependentDeleted = invalidateLargeBinaryDependents(sourceExecutionIds)
     val cacheEntries = dao.listBySourceExecutionIds(sourceExecutionIds)
     if (cacheEntries.isEmpty) {
-      return SourceExecutionInvalidationResult(0, Set.empty)
+      return SourceExecutionInvalidationResult(dependentDeleted, Set.empty)
     }
     val resultUris = cacheEntries.map(_.resultUri).distinct
     deleteOperatorPortResultsByUris(resultUris)
     val deleted = dao.deleteBySourceExecutionIds(sourceExecutionIds)
     clearCachedResultDocuments(resultUris)
-    SourceExecutionInvalidationResult(deleted, resultUris.toSet)
+    SourceExecutionInvalidationResult(deleted + dependentDeleted, resultUris.toSet)
+  }
+
+  /**
+    * Drop cache rows that may reference the large binaries of executions about to be deleted.
+    *
+    * A LARGE_BINARY value is only a pointer into objects/{executionId}/; the bytes are deleted
+    * together with that execution. When a later execution reuses a cached large-binary output,
+    * its own outputs can carry those pointers on (an operator that keeps its input columns
+    * passes them through), so its cache rows would dangle once the earlier execution is gone.
+    * Only a later execution can have reused the earlier one's cache, and execution ids are
+    * increasing, so the rows at risk are the large-binary rows of the same workflow produced by
+    * an execution with a larger id. Those are dropped; their result documents stay, because
+    * they still belong to executions that are not being deleted.
+    *
+    * @param deletedExecutionIds executions whose large binaries are about to be deleted
+    * @return number of cache rows dropped
+    */
+  private def invalidateLargeBinaryDependents(deletedExecutionIds: Seq[Long]): Int = {
+    val deletedSet = deletedExecutionIds.toSet
+    dao
+      .workflowIdsOfExecutions(deletedExecutionIds)
+      .groupBy(_._2)
+      .map {
+        case (workflowId, executionsOfWorkflow) =>
+          val earliestDeleted = executionsOfWorkflow.keys.min
+          val atRisk = dao
+            .listByWorkflow(workflowId, Int.MaxValue, 0)
+            .filter { entry =>
+              // A row without a source execution cannot be ordered, so it is treated as later.
+              val laterExecution = entry.sourceExecutionId
+                .forall(eid => eid > earliestDeleted && !deletedSet.contains(eid))
+              laterExecution && resultHasLargeBinary(entry.resultUri)
+            }
+          if (atRisk.isEmpty) 0
+          else {
+            logger.info(
+              s"Dropping ${atRisk.size} large-binary cache row(s) of workflow $workflowId that " +
+                s"may reference binaries of deleted execution(s) ${executionsOfWorkflow.keys.toSeq.sorted
+                  .mkString(", ")}"
+            )
+            dao.deleteByGlobalPortAndHashes(
+              workflowId,
+              atRisk.map(entry => (entry.globalPortId, entry.subdagHash))
+            )
+          }
+      }
+      .sum
   }
 
   /**
@@ -347,4 +369,18 @@ class OperatorPortCacheService(dao: OperatorPortCacheDao) extends LazyLogging {
       "Cost-aware eviction not yet implemented (Phase 3: Lifecycle management)"
     )
   }
+}
+
+object OperatorPortCacheService {
+
+  /**
+    * True if the stored result at `resultUri` has a LARGE_BINARY column. When the schema cannot
+    * be read, this answers true: treating an unknown entry as large-binary only costs a
+    * recomputation, while the opposite could leave a dangling reference in the cache.
+    */
+  def storedResultHasLargeBinary(resultUri: URI): Boolean =
+    Try(DocumentFactory.openDocument(resultUri)._2).toOption.flatten match {
+      case Some(schema) => schema.getAttributes.exists(_.getType == AttributeType.LARGE_BINARY)
+      case None         => true
+    }
 }

@@ -20,7 +20,11 @@
 package org.apache.texera.web.dao
 
 import org.apache.texera.dao.SqlServer
-import org.apache.texera.dao.jooq.generated.Tables.OPERATOR_PORT_CACHE
+import org.apache.texera.dao.jooq.generated.Tables.{
+  OPERATOR_PORT_CACHE,
+  WORKFLOW_EXECUTIONS,
+  WORKFLOW_VERSION
+}
 import org.jooq.DSLContext
 import org.jooq.impl.DSL
 
@@ -239,6 +243,30 @@ class OperatorPortCacheDao(sqlServer: SqlServer) {
       .deleteFrom(OPERATOR_PORT_CACHE)
       .where(OPERATOR_PORT_CACHE.WORKFLOW_ID.eq(workflowId.toInt))
       .execute()
+  }
+
+  /**
+    * Map each given execution to the workflow it ran, via workflow_executions -> workflow_version.
+    * Executions whose rows no longer exist are absent from the result.
+    *
+    * @param executionIds execution IDs to resolve
+    * @return execution ID -> workflow ID
+    */
+  def workflowIdsOfExecutions(executionIds: Seq[Long]): Map[Long, Long] = {
+    val eids = executionIds.distinct
+    if (eids.isEmpty) {
+      return Map.empty
+    }
+    context
+      .select(WORKFLOW_EXECUTIONS.EID, WORKFLOW_VERSION.WID)
+      .from(WORKFLOW_EXECUTIONS)
+      .join(WORKFLOW_VERSION)
+      .on(WORKFLOW_VERSION.VID.eq(WORKFLOW_EXECUTIONS.VID))
+      .where(WORKFLOW_EXECUTIONS.EID.in(eids.map(eid => Int.box(eid.toInt)).asJava))
+      .fetch()
+      .asScala
+      .map(r => r.value1().longValue() -> r.value2().longValue())
+      .toMap
   }
 
   /**
