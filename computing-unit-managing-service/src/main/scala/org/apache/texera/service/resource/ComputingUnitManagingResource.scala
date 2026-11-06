@@ -810,6 +810,8 @@ class ComputingUnitManagingResource {
 
       unit.setTerminateTime(new Timestamp(System.currentTimeMillis()))
       cuDao.update(unit)
+      // A recreated unit should start from a clean result cache.
+      ComputingUnitHelpers.dropResultCacheOfComputingUnits(ctx, Seq(cuid.intValue()))
     }
     Response.ok().build()
   }

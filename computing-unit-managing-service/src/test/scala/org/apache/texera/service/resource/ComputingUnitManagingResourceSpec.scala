@@ -49,6 +49,7 @@ import org.apache.texera.service.resource.ComputingUnitManagingResource.{
   WorkflowComputingUnitMetrics,
   WorkflowComputingUnitResourceLimit
 }
+import org.apache.texera.service.util.ResultCacheFixture
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -257,6 +258,26 @@ class ComputingUnitManagingResourceSpec
 
     response.getStatus shouldBe 400
     isTerminated(913) shouldBe false
+  }
+
+  it should "drop the result cache of the unit's executions, and keep other units' cache" in {
+    insertLocalUnit(cuid = 914, ownerUid = 902, name = "cache-owner-cu")
+    insertLocalUnit(cuid = 915, ownerUid = 902, name = "cache-other-cu")
+    ResultCacheFixture.seed(getDSLContext, wid = 914, uid = 902, Map(9140 -> 914, 9150 -> 915))
+
+    val response = resource.terminateComputingUnit(914, strangerUser)
+
+    response.getStatus shouldBe 200
+    ResultCacheFixture.cachedSourceExecutions(getDSLContext, 914) shouldBe Set(9150L)
+  }
+
+  it should "keep the result cache when the termination is rejected" in {
+    insertLocalUnit(cuid = 916, ownerUid = 901, name = "cache-rejected-cu")
+    ResultCacheFixture.seed(getDSLContext, wid = 916, uid = 901, Map(9160 -> 916))
+
+    resource.terminateComputingUnit(916, strangerUser).getStatus shouldBe 400
+
+    ResultCacheFixture.cachedSourceExecutions(getDSLContext, 916) shouldBe Set(9160L)
   }
 
   it should "return 404 when an admin terminates a nonexistent unit" in {

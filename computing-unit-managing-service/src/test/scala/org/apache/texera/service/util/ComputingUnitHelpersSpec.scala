@@ -320,4 +320,49 @@ class ComputingUnitHelpersSpec
     computingUnitDao.fetchOneByCuid(600).getTerminateTime shouldBe null
     computingUnitDao.fetchOneByCuid(602).getTerminateTime shouldBe null
   }
+
+  it should "drop the result cache of the vanished units' executions only" in {
+    userDao.insert(makeUser(610, "dave", "dave@example.com", null))
+    val present = kubernetesUnit(610, 610)
+    present.setName("present")
+    val gone = kubernetesUnit(611, 610)
+    gone.setName("gone")
+    Seq(present, gone).foreach(computingUnitDao.insert(_))
+    ResultCacheFixture.seed(getDSLContext, wid = 610, uid = 610, Map(6100 -> 610, 6101 -> 611))
+
+    ComputingUnitHelpers.reconcileVanishedKubernetesUnits(
+      computingUnitDao,
+      List(present, gone),
+      Map(KubernetesClient.generatePodName(610) -> "Running")
+    )
+
+    ResultCacheFixture.cachedSourceExecutions(getDSLContext, 610) shouldBe Set(6100L)
+  }
+
+  // ── dropResultCacheOfComputingUnits ─
+
+  "dropResultCacheOfComputingUnits" should
+    "delete exactly the cache rows produced on the given units" in {
+    userDao.insert(makeUser(620, "erin", "erin@example.com", null))
+    Seq(620, 621, 622).foreach { cuid =>
+      val unit = localUnit(cuid, 620)
+      unit.setName(s"unit-$cuid")
+      computingUnitDao.insert(unit)
+    }
+    ResultCacheFixture.seed(
+      getDSLContext,
+      wid = 620,
+      uid = 620,
+      Map(6200 -> 620, 6201 -> 621, 6202 -> 622, 6203 -> 620)
+    )
+
+    val deleted = ComputingUnitHelpers.dropResultCacheOfComputingUnits(getDSLContext, Seq(620, 621))
+
+    deleted shouldBe 3
+    ResultCacheFixture.cachedSourceExecutions(getDSLContext, 620) shouldBe Set(6202L)
+  }
+
+  it should "do nothing for no units" in {
+    ComputingUnitHelpers.dropResultCacheOfComputingUnits(getDSLContext, Seq.empty) shouldBe 0
+  }
 }

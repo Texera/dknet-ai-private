@@ -18,6 +18,7 @@
 
 package org.apache.texera.service.util
 
+import org.apache.texera.dao.jooq.generated.Tables.{OPERATOR_PORT_CACHE, WORKFLOW_EXECUTIONS}
 import org.apache.texera.dao.jooq.generated.enums.WorkflowComputingUnitTypeEnum
 import org.apache.texera.dao.jooq.generated.tables.daos.{UserDao, WorkflowComputingUnitDao}
 import org.apache.texera.dao.jooq.generated.tables.pojos.WorkflowComputingUnit
@@ -26,12 +27,40 @@ import org.apache.texera.service.resource.ComputingUnitManagingResource.{
   WorkflowComputingUnitMetrics
 }
 import org.apache.texera.service.resource.ComputingUnitState.{ComputingUnitState, Pending, Running}
-import org.jooq.EnumType
+import org.jooq.{DSLContext, EnumType}
 
 import java.sql.Timestamp
 import scala.jdk.CollectionConverters.{CollectionHasAsScala, SeqHasAsJava}
 
 object ComputingUnitHelpers {
+
+  /**
+    * Delete the operator-result cache rows produced by executions that ran on `cuids`. Called
+    * when those units are terminated, so a user who recreates a unit starts from a clean cache
+    * instead of clearing it by hand.
+    *
+    * Only the cache rows go. The executions' results and large binaries stay, so the execution
+    * history still shows them; they are cleaned up with their executions as before. Keeping the
+    * binaries also means no cache row elsewhere is left pointing at deleted bytes.
+    *
+    * @return number of cache rows deleted
+    */
+  def dropResultCacheOfComputingUnits(ctx: DSLContext, cuids: Seq[Int]): Int = {
+    if (cuids.isEmpty) {
+      return 0
+    }
+    ctx
+      .deleteFrom(OPERATOR_PORT_CACHE)
+      .where(
+        OPERATOR_PORT_CACHE.SOURCE_EXECUTION_ID.in(
+          ctx
+            .select(WORKFLOW_EXECUTIONS.EID.cast(classOf[java.lang.Long]))
+            .from(WORKFLOW_EXECUTIONS)
+            .where(WORKFLOW_EXECUTIONS.CUID.in(cuids.distinct.map(Int.box).asJava))
+        )
+      )
+      .execute()
+  }
 
   /**
     * Owner (avatar, name) keyed by uid, resolved in one query. Blank values collapse to `null`;
@@ -202,6 +231,7 @@ object ComputingUnitHelpers {
       val now = new Timestamp(System.currentTimeMillis())
       vanished.foreach(_.setTerminateTime(now))
       dao.update(vanished.asJava)
+      dropResultCacheOfComputingUnits(dao.configuration().dsl(), vanished.map(_.getCuid.intValue()))
     }
     partitioned._1
   }
