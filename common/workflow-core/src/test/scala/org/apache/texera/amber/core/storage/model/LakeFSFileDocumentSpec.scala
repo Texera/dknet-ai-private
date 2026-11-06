@@ -27,7 +27,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 
-import java.io.{ByteArrayInputStream, InputStream}
+import java.io.{ByteArrayInputStream, IOException, InputStream}
 import java.net.{InetSocketAddress, URI, URLDecoder, URLEncoder}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
@@ -88,6 +88,14 @@ class LakeFSFileDocumentSpec
   /** Request paths that should answer 500 instead of being served, for this one test. */
   @volatile private var failing: Set[String] = Set.empty
 
+  /**
+    * Request paths that should declare their full Content-Length but send only half the body, for
+    * this one test. This is what a proxy timeout looks like to the client: Envoy's default 15s on
+    * the MinIO route closed presigned downloads mid-body, and HttpURLConnection reported that as an
+    * ordinary end of stream.
+    */
+  @volatile private var truncating: Set[String] = Set.empty
+
   private val repositoryName = "texera-file-doc"
   private val fileName = "records.csv"
   // Most dataset and model files live under a directory, so the read path is driven over both
@@ -100,8 +108,12 @@ class LakeFSFileDocumentSpec
   // class makes.
   private val nestedSegments = Seq("nested", "dir", fileName)
 
-  private def statPath = s"/api/v1/repositories/$repositoryName/refs/$versionHash/objects/stat"
+  private def statPath = statPathAt(versionHash)
   private def objectPath = s"/api/v1/repositories/$repositoryName/refs/$versionHash/objects"
+  // The stub answers the lookup for any ref, so a test can address a branch rather than a commit.
+  private def statPathAt(ref: String) =
+    s"/api/v1/repositories/$repositoryName/refs/$ref/objects/stat"
+  private val anyStatPath = s"/api/v1/repositories/$repositoryName/refs/[^/]+/objects/stat"
   private def presignedPath = "/signed-blob/records.csv"
 
   // Longer than asFile's 1024-byte copy buffer and not a multiple of it (2502 bytes), so the copy
@@ -136,19 +148,22 @@ class LakeFSFileDocumentSpec
         if (failing.contains(uri.getPath)) (500, """{"message":"stubbed failure"}""")
         else
           uri.getPath match {
-            case p if p == statPath      => (200, objectStatsJson)
-            case p if p == presignedPath => (200, presignedContent)
-            case p if p == objectPath    => (200, fallbackContent)
-            case p                       => (501, s"""{"message":"no stub route for $p"}""")
+            case p if p.matches(anyStatPath) => (200, objectStatsJson)
+            case p if p == presignedPath     => (200, presignedContent)
+            case p if p == objectPath        => (200, fallbackContent)
+            case p                           => (501, s"""{"message":"no stub route for $p"}""")
           }
 
       val bytes = body.getBytes(StandardCharsets.UTF_8)
       val contentType =
-        if (uri.getPath == statPath || failing.contains(uri.getPath)) "application/json"
+        if (uri.getPath.matches(anyStatPath) || failing.contains(uri.getPath)) "application/json"
         else "application/octet-stream"
       exchange.getResponseHeaders.set("Content-Type", contentType)
       exchange.sendResponseHeaders(status, bytes.length.toLong)
-      exchange.getResponseBody.write(bytes)
+      if (truncating.contains(uri.getPath))
+        // Closing short of the declared length makes the JDK server drop the connection.
+        exchange.getResponseBody.write(bytes, 0, bytes.length / 2)
+      else exchange.getResponseBody.write(bytes)
     } finally exchange.close()
   }
 
@@ -175,6 +190,10 @@ class LakeFSFileDocumentSpec
     super.beforeEach()
     requests.clear()
     failing = Set.empty
+    truncating = Set.empty
+    // Downloads are shared JVM-wide, so without this a file one test materialized would be served
+    // to the next without any request reaching the stub.
+    LakeFSFileDocument.resetSharedDownloads()
   }
 
   private def hits: List[Hit] = requests.asScala.toList
@@ -190,6 +209,12 @@ class LakeFSFileDocumentSpec
   /** How the document renders that nested path, derived the same way production renders it. */
   private def nestedRelativePath: String =
     Paths.get(nestedSegments.head, nestedSegments.tail: _*).toString
+
+  /** Temp files asFile has left on disk, to show a failed download does not leave one behind. */
+  private def versionedTempFiles: Set[String] =
+    Option(new java.io.File(System.getProperty("java.io.tmpdir")).list())
+      .map(_.filter(_.startsWith("versionedFile")).toSet)
+      .getOrElse(Set.empty)
 
   private def readFully(doc: LakeFSFileDocument): String = {
     val stream = doc.asInputStream()
@@ -388,6 +413,16 @@ class LakeFSFileDocumentSpec
     hits.map(_.path) shouldEqual List(statPath, presignedPath, objectPath)
   }
 
+  it should "fail the read, not end it early, when the presigned body stops short" in {
+    truncating = Set(presignedPath)
+
+    // The cut arrives after asInputStream has returned, so there is nothing to fall back to; what
+    // matters is that the caller hears about it. Ending the stream quietly is what turned a 1.3 GB
+    // Arrow file into "missing Magic number" with different bytes on every run.
+    val thrown = intercept[IOException](readFully(servedDoc()))
+    thrown.getMessage should include(s"of ${presignedContent.length} bytes")
+  }
+
   it should "name the whole nested relative path on both hops, not the file's last segment" in {
     failing = Set(statPath)
 
@@ -425,6 +460,43 @@ class LakeFSFileDocumentSpec
     } finally Files.deleteIfExists(first.toPath)
   }
 
+  it should "fail, and leave no partial temp file, when the download is cut short" in {
+    truncating = Set(presignedPath)
+    val before = versionedTempFiles
+
+    intercept[IOException](servedDoc().asFile())
+    versionedTempFiles shouldBe before
+
+    // Nor is the failure remembered: once the connection holds, the same file reads in full.
+    truncating = Set.empty
+    val file = servedDoc().asFile()
+    new String(Files.readAllBytes(file.toPath), StandardCharsets.UTF_8) shouldBe presignedContent
+  }
+
+  it should "download a commit's file once for every document over it" in {
+    // Every compile builds a fresh document, so a per-document memo alone re-downloaded the file on
+    // each edit of the workflow: 1.3 GB per click, and a temp copy left behind each time. A file at
+    // a commit never changes, so later documents can be handed the first download.
+    val first = servedDoc().asFile()
+    requests.clear()
+
+    val second = servedDoc().asFile()
+    second.getPath shouldBe first.getPath
+    hits.map(_.path) should not contain presignedPath
+  }
+
+  it should "not share a download of a branch, whose contents can move" in {
+    def branchDoc() = datasetDoc(new URI(s"dataset:///$repositoryName/main/$fileName"))
+    val first = branchDoc().asFile()
+    requests.clear()
+
+    val second = branchDoc().asFile()
+    try {
+      second.getPath should not be first.getPath
+      hits.map(_.path) shouldEqual List(statPathAt("main"), presignedPath)
+    } finally Seq(first, second).foreach(f => Files.deleteIfExists(f.toPath))
+  }
+
   it should "close the stream it copied from" in {
     // A leaked stream here is a leaked socket per versioned-file read in a long-running worker
     // (the shape of the Iceberg reader leak, #6882). The HTTP stub cannot observe the close, so
@@ -451,8 +523,8 @@ class LakeFSFileDocumentSpec
     } finally Files.deleteIfExists(file.toPath)
   }
 
-  "clear" should "delete the materialized temp file and let a later asFile re-materialize it" in {
-    val doc = servedDoc()
+  "clear" should "delete a branch's temp file and let a later asFile re-materialize it" in {
+    val doc = datasetDoc(new URI(s"dataset:///$repositoryName/main/$fileName"))
     val first = doc.asFile()
     // A *materialized* file, not merely the empty placeholder Files.createTempFile leaves behind:
     // existence alone is the JDK's guarantee, and the precondition this test destroys and rebuilds
@@ -472,6 +544,15 @@ class LakeFSFileDocumentSpec
       new String(Files.readAllBytes(second.toPath), StandardCharsets.UTF_8) shouldBe
         presignedContent
     } finally Files.deleteIfExists(second.toPath)
+  }
+
+  it should "leave a commit's shared download in place for the other documents reading it" in {
+    val doc = servedDoc()
+    val file = doc.asFile()
+
+    doc.clear()
+    Files.exists(file.toPath) shouldBe true
+    servedDoc().asFile().getPath shouldBe file.getPath
   }
 
   it should "do nothing when no temp file has been materialized" in {

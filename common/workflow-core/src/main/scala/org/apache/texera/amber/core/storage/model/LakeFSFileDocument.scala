@@ -30,12 +30,14 @@ import org.apache.texera.amber.core.storage.model.LakeFSFileDocument.{
 import org.apache.texera.amber.core.storage.util.LakeFSStorageClient
 import org.apache.texera.amber.core.storage.util.dataset.GitVersionControlLocalFileStorage
 
-import java.io.{File, FileOutputStream, InputStream}
+import java.io.{File, FileOutputStream, FilterInputStream, IOException, InputStream}
 import java.net._
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.{ZipEntry, ZipOutputStream}
 import scala.jdk.CollectionConverters.IteratorHasAsScala
+import scala.util.control.NonFatal
 
 object LakeFSFileDocument {
   // Requests go to the FileService, which authenticates them as a user. Resolved per read rather
@@ -78,6 +80,68 @@ object LakeFSFileDocument {
       case ResourceType.Dataset => datasetPresignEndpoint
       case ResourceType.Model   => modelPresignEndpoint
     }
+
+  // A file at a commit never changes, so one download of it can serve every document over it.
+  // Each compile builds fresh documents, and without this an edit to a workflow re-downloaded every
+  // file its scan operators read -- 1.3 GB per click for a large Arrow file, with a temp copy left
+  // behind each time. Branch refs are not shared: their contents move.
+  private val CommitId = "[0-9a-f]{40,64}".r
+
+  private case class SharedKey(
+      resourceType: ResourceType.Value,
+      repositoryName: String,
+      commit: String,
+      fileRelativePath: String
+  )
+
+  private val sharedDownloads = new ConcurrentHashMap[SharedKey, File]()
+  // Held while a key downloads, so documents asking for the same file at once wait for one copy
+  // instead of each starting their own.
+  private val downloadLocks = new ConcurrentHashMap[SharedKey, AnyRef]()
+
+  /** Deletes every shared download and forgets it. For tests, which need each case to start cold. */
+  private[storage] def resetSharedDownloads(): Unit = {
+    sharedDownloads.values().forEach(file => Files.deleteIfExists(file.toPath))
+    sharedDownloads.clear()
+  }
+}
+
+/**
+  * Fails a read that ends before the length the server declared. HttpURLConnection reports a
+  * connection closed mid-body as an ordinary end of stream, so without this a proxy timeout --
+  * Envoy's 15s default on the MinIO route -- hands the caller a silently truncated file, which a
+  * format reader then rejects as corrupt.
+  */
+private class LengthCheckedInputStream(in: InputStream, expectedLength: Long, what: String)
+    extends FilterInputStream(in) {
+  private var received = 0L
+
+  override def read(): Int = {
+    val byte = super.read()
+    if (byte == -1) checkComplete() else received += 1
+    byte
+  }
+
+  override def read(buffer: Array[Byte], offset: Int, length: Int): Int = {
+    val count = super.read(buffer, offset, length)
+    if (count == -1) checkComplete() else received += count
+    count
+  }
+
+  override def skip(n: Long): Long = {
+    val skipped = super.skip(n)
+    received += skipped
+    skipped
+  }
+
+  override def markSupported(): Boolean = false
+
+  private def checkComplete(): Unit =
+    if (expectedLength >= 0 && received < expectedLength)
+      throw new IOException(
+        s"Download of $what ended after $received of $expectedLength bytes: the connection was " +
+          "closed before the whole file arrived."
+      )
 }
 
 /**
@@ -123,6 +187,14 @@ private[storage] class LakeFSFileDocument(
   // Extract components from URI using the utility function
   protected val (repositoryName, versionHash, fileRelativePath) = parseUri(uri)
 
+  private val sharedKey: Option[LakeFSFileDocument.SharedKey] =
+    if (!isDirectory && LakeFSFileDocument.CommitId.matches(versionHash))
+      Some(
+        LakeFSFileDocument
+          .SharedKey(resourceType, repositoryName, versionHash, fileRelativePath.toString)
+      )
+    else None
+
   protected var tempFile: Option[File] = None
 
   override def getURI: URI = uri
@@ -146,69 +218,97 @@ private[storage] class LakeFSFileDocument(
           getVersionHash(),
           getFileRelativePath()
         )
-        new URL(presignUrl).openStream()
+        openPresigned(presignUrl)
       } catch {
         case e: Exception =>
           fallbackToLakeFS(e)
       }
     } else {
-      val presignRequestUrl =
-        s"$presignEndpoint?repositoryName=${getRepositoryName()}&commitHash=${getVersionHash()}&filePath=${URLEncoder
-          .encode(getFileRelativePath(), StandardCharsets.UTF_8.name())}"
-
-      val connection = new URL(presignRequestUrl).openConnection().asInstanceOf[HttpURLConnection]
-      connection.setRequestMethod("GET")
-      connection.setRequestProperty("Authorization", s"Bearer $userJwtToken")
-
-      try {
-        val responseCode = connection.getResponseCode
-        // A refusal is an answer, not an outage: falling back here would fetch the file with the
-        // deployment's own LakeFS credentials and hand the user bytes the file service just said
-        // they may not have. Only a failure to *reach* an answer may fall back.
-        if (
-          responseCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
-          responseCode == HttpURLConnection.HTTP_FORBIDDEN
-        ) {
-          // Logged, not just thrown: this is the one read failure that does not fall back, so
-          // without a line here the only symptom is an operator further downstream reporting
-          // that no schema is available, with nothing saying why.
-          logger.error(
-            s"$presignEndpoint refused the request for ${getFileRelativePath()} in " +
-              s"${getRepositoryName()} with HTTP $responseCode. Reading it directly would use " +
-              "this deployment's own credentials and return what the refusal withheld, so the " +
-              "read fails instead. A 401 usually means the run's token was rejected rather " +
-              "than that the user lacks access."
-          )
-          throw new FileAccessDeniedException(
-            s"Not authorized to read ${getFileRelativePath()} from ${getRepositoryName()} " +
-              s"(HTTP $responseCode)."
-          )
-        }
-        if (responseCode != HttpURLConnection.HTTP_OK) {
-          throw new RuntimeException(
-            s"Failed to retrieve presigned URL: HTTP $responseCode"
-          )
-        }
-
-        // Read response body as a string
-        val responseBody =
-          new String(connection.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
-
-        // Extract presigned URL from JSON response
-        val presignedUrl = responseBody
-          .split("\"presignedUrl\"\\s*:\\s*\"")(1)
-          .split("\"")(0)
-
-        new URL(presignedUrl).openStream()
-      } catch {
+      try openPresigned(requestPresignedUrl())
+      catch {
         case e: FileAccessDeniedException => throw e
         case e: Exception =>
           fallbackToLakeFS(e)
-      } finally {
-        connection.disconnect()
       }
     }
   }
+
+  private def openPresigned(
+      presignedUrl: String,
+      what: String = getFileRelativePath()
+  ): InputStream = {
+    val connection = new URL(presignedUrl).openConnection()
+    val stream = connection.getInputStream
+    new LengthCheckedInputStream(stream, connection.getContentLengthLong, what)
+  }
+
+  /** Asks the file service, as the run's user, for a presigned URL; it is also the access check. */
+  private def requestPresignedUrl(): String = {
+    val presignRequestUrl =
+      s"$presignEndpoint?repositoryName=${getRepositoryName()}&commitHash=${getVersionHash()}&filePath=${URLEncoder
+        .encode(getFileRelativePath(), StandardCharsets.UTF_8.name())}"
+
+    val connection = new URL(presignRequestUrl).openConnection().asInstanceOf[HttpURLConnection]
+    connection.setRequestMethod("GET")
+    connection.setRequestProperty("Authorization", s"Bearer $userJwtToken")
+
+    try {
+      val responseCode = connection.getResponseCode
+      // A refusal is an answer, not an outage: falling back here would fetch the file with the
+      // deployment's own LakeFS credentials and hand the user bytes the file service just said
+      // they may not have. Only a failure to *reach* an answer may fall back.
+      if (
+        responseCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
+        responseCode == HttpURLConnection.HTTP_FORBIDDEN
+      ) {
+        // Logged, not just thrown: this is the one read failure that does not fall back, so
+        // without a line here the only symptom is an operator further downstream reporting
+        // that no schema is available, with nothing saying why.
+        logger.error(
+          s"$presignEndpoint refused the request for ${getFileRelativePath()} in " +
+            s"${getRepositoryName()} with HTTP $responseCode. Reading it directly would use " +
+            "this deployment's own credentials and return what the refusal withheld, so the " +
+            "read fails instead. A 401 usually means the run's token was rejected rather " +
+            "than that the user lacks access."
+        )
+        throw new FileAccessDeniedException(
+          s"Not authorized to read ${getFileRelativePath()} from ${getRepositoryName()} " +
+            s"(HTTP $responseCode)."
+        )
+      }
+      if (responseCode != HttpURLConnection.HTTP_OK) {
+        throw new RuntimeException(
+          s"Failed to retrieve presigned URL: HTTP $responseCode"
+        )
+      }
+
+      // Read response body as a string
+      val responseBody =
+        new String(connection.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
+
+      // Extract presigned URL from JSON response
+      responseBody
+        .split("\"presignedUrl\"\\s*:\\s*\"")(1)
+        .split("\"")(0)
+    } finally {
+      connection.disconnect()
+    }
+  }
+
+  /**
+    * The access check a download would have made, for a read served from a shared copy instead: a
+    * copy one user downloaded must not reach a user the file service would refuse. As in
+    * asInputStream, only a refusal fails the read; an unreachable file service would have fallen
+    * back to LakeFS there, so it does not withhold the copy here.
+    */
+  private def authorizeSharedRead(): Unit =
+    if (userJwtToken.nonEmpty)
+      try requestPresignedUrl()
+      catch {
+        case e: FileAccessDeniedException => throw e
+        case NonFatal(e) =>
+          logger.warn(s"${e.getMessage}. Serving the shared copy as a LakeFS fallback would.", e)
+      }
 
   override def asFile(): File = {
     tempFile match {
@@ -236,11 +336,36 @@ private[storage] class LakeFSFileDocument(
           tempFile = Some(file)
           file
         } else {
-          // Handle single file case
-          val tempFilePath = Files.createTempFile("versionedFile", ".tmp")
-          val tempFileStream = new FileOutputStream(tempFilePath.toFile)
-          val inputStream = asInputStream()
+          val file = sharedKey match {
+            case Some(key) =>
+              LakeFSFileDocument.downloadLocks.computeIfAbsent(key, _ => new Object).synchronized {
+                Option(LakeFSFileDocument.sharedDownloads.get(key)).filter(_.exists()) match {
+                  case Some(shared) =>
+                    authorizeSharedRead()
+                    shared
+                  case None =>
+                    val downloaded = download()
+                    downloaded.deleteOnExit()
+                    LakeFSFileDocument.sharedDownloads.put(key, downloaded)
+                    downloaded
+                }
+              }
+            case None => download()
+          }
+          tempFile = Some(file)
+          file
+        }
+    }
+  }
 
+  /** Copies the file to a new temp file, deleting it again if the copy does not finish. */
+  private def download(): File = {
+    val tempFilePath = Files.createTempFile("versionedFile", ".tmp")
+    try {
+      val tempFileStream = new FileOutputStream(tempFilePath.toFile)
+      try {
+        val inputStream = asInputStream()
+        try {
           val buffer = new Array[Byte](1024)
 
           // Create an iterator to repeatedly call inputStream.read, and direct buffered data to file
@@ -248,22 +373,21 @@ private[storage] class LakeFSFileDocument(
             .continually(inputStream.read(buffer))
             .takeWhile(_ != -1)
             .foreach(tempFileStream.write(buffer, 0, _))
-
-          inputStream.close()
-          tempFileStream.close()
-
-          val file = tempFilePath.toFile
-          tempFile = Some(file)
-          file
-        }
+        } finally inputStream.close()
+      } finally tempFileStream.close()
+      tempFilePath.toFile
+    } catch {
+      case e: Throwable =>
+        Files.deleteIfExists(tempFilePath)
+        throw e
     }
   }
 
   override def clear(): Unit = {
-    // remove the temporary file, if one was materialized
+    // remove the temporary file, if one was materialized and is this document's alone
     tempFile match {
-      case Some(file) => Files.delete(file.toPath)
-      case None       => // Do nothing
+      case Some(file) if sharedKey.isEmpty => Files.delete(file.toPath)
+      case _                               => // a shared copy stays for other documents over it
     }
     tempFile = None
   }
@@ -483,7 +607,7 @@ private[storage] class LakeFSFileDocument(
   ): InputStream = {
     if (userJwtToken.isEmpty) {
       val presignUrl = LakeFSStorageClient.getFilePresignedUrl(datasetName, versionHash, filePath)
-      new URL(presignUrl).openStream()
+      openPresigned(presignUrl, filePath)
     } else {
       val presignRequestUrl =
         s"$presignEndpoint?repositoryName=${datasetName}&commitHash=${versionHash}&filePath=${URLEncoder
@@ -504,7 +628,7 @@ private[storage] class LakeFSFileDocument(
       val presignedUrl = responseBody.split("\"presignedUrl\"\\s*:\\s*\"")(1).split("\"")(0)
 
       connection.disconnect()
-      new URL(presignedUrl).openStream()
+      openPresigned(presignedUrl, filePath)
     }
   }
 }
