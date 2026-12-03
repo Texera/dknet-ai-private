@@ -50,6 +50,7 @@ spec:
                 secretKeyRef:
                   name: {{ .Release.Name }}-postgresql
                   key: postgres-password
+            {{- if .Values.lakekeeper.enabled }}
             # Workflow Result (Lakekeeper REST catalog). Lakekeeper gives the reader the S3
             # location and signs its S3 requests, so no S3 settings are needed here.
             - name: STORAGE_ICEBERG_CATALOG_TYPE
@@ -58,6 +59,21 @@ spec:
               value: http://{{ .Release.Name }}-lakekeeper:{{ .Values.lakekeeper.catalog.service.externalPort }}/catalog
             - name: STORAGE_ICEBERG_CATALOG_REST_WAREHOUSE_NAME
               value: {{ .Values.lakekeeperInit.warehouse.name | quote }}
+            {{- else }}
+            # Fork (dknet): Lakekeeper is off and results live in the bundled Postgres Iceberg
+            # catalog, as for the webserver and the computing-unit manager.
+            - name: STORAGE_ICEBERG_CATALOG_TYPE
+              value: postgres
+            - name: STORAGE_ICEBERG_CATALOG_POSTGRES_URI_WITHOUT_SCHEME
+              value: {{ .Release.Name }}-postgresql:5432/texera_iceberg_catalog
+            - name: STORAGE_ICEBERG_CATALOG_POSTGRES_USERNAME
+              value: postgres
+            - name: STORAGE_ICEBERG_CATALOG_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-postgresql
+                  key: postgres-password
+            {{- end }}
             {{- range .Values.texeraEnvVars }}
             - name: {{ .name }}
               value: "{{ .value }}"

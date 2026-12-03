@@ -171,7 +171,9 @@ agentService:
 
 litellm:
     enabled: true
-    image: ghcr.io/berriai/litellm:main-stable
+    # Pinned (live since 2026-10-27): 1.106+ gzips replies, which the access-control LiteLLM
+    # proxy mangles (apache/texera#9080). Keep in step with the live deployment.
+    image: ghcr.io/berriai/litellm:v1.83.10-stable
     numOfPods: 1
     # masterKey: in override-dknet-2.secrets.yaml
     # providerApiKeys: in override-dknet-2.secrets.yaml
