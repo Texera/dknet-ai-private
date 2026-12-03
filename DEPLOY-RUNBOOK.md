@@ -156,4 +156,4 @@ up the new one.
 |---|---|---|---|
 | 2026-11-08 | `dknet-alphafold3-1c6c9e8-rfix` | 1c6c9e8 + uncommitted R fixes | Built from an unpushed local commit |
 | ~2026-11-18 | `dknet-alphafold3-22810c7` | 22810c7 (origin) | Dropped 1c6c9e8's commits and the R fixes |
-| pending | `dknet-alphafold3-60eea74` | 60eea74 | 1c6c9e8 + PR #50 + committed R fixes (7d45fcea7) |
+| 2026-12-03 | `dknet-alphafold3-60eea74` | 60eea74 | 1c6c9e8 + PR #50 + committed R fixes (7d45fcea7). CU manager + prepuller switched 2026-12-03 |
