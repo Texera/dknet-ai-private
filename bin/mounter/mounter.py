@@ -250,8 +250,8 @@ def do_mount(cuid, repo, commit, jwt, file_service_base):
     ]
     if CACHE_ROOT:
         # CACHE_ROOT itself is never created here, only the two levels under it. The chart
-        # mounts it as a volume, so if it is missing the volume is missing -- and creating it
-        # would put the cache in the container's own writable layer, where it is lost on
+        # mounts it as a volume, so if it is missing the volume is missing -- and creating
+        # it would put the cache in the container's own writable layer, where it is lost on
         # restart and can fill the node's disk with hundreds of GB nobody is watching.
         if not os.path.isdir(CACHE_ROOT):
             raise RuntimeError(

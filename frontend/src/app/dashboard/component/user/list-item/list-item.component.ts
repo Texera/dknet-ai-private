@@ -92,6 +92,8 @@ export class ListItemComponent implements OnChanges {
   @ViewChild("descriptionInput") descriptionInput!: ElementRef;
   editingName = false;
   editingDescription = false;
+  renderedDescription = "";
+
   likeCount: number = 0;
   viewCount = 0;
   entryLink: string[] = [];
@@ -160,9 +162,23 @@ export class ListItemComponent implements OnChanges {
     this.isLiked = this.entry.isLiked;
   }
 
+  private renderMarkdownPreview(text: string | undefined): void {
+    const trimmed = (text ?? "").trim();
+    if (!trimmed) {
+      this.renderedDescription = "";
+      return;
+    }
+    this.renderedDescription = trimmed
+      .replace(/[#*_~`>|]/g, "")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1") // [text](url) → text
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   ngOnChanges(changes: SimpleChanges): void {
     if (changes["entry"]) {
       this.initializeEntry();
+      this.renderMarkdownPreview(this.entry.description);
     }
   }
 
@@ -254,6 +270,8 @@ export class ListItemComponent implements OnChanges {
   }
 
   onEditDescription(): void {
+    if (!this.editable) return;
+
     this.originalDescription = this.entry.description;
     this.editingDescription = true;
     setTimeout(() => {
@@ -282,10 +300,16 @@ export class ListItemComponent implements OnChanges {
       .subscribe({
         next: () => {
           this.entry[propertyName] = newValue; // Dynamic property assignment
+          if (propertyName === "description") {
+            this.renderMarkdownPreview(newValue);
+          }
         },
         error: (err: unknown) => {
           this.notificationService.error(extractErrorMessage(err));
           (this.entry as any)[propertyName] = originalValue ?? ""; // Fallback to original value
+          if (propertyName === "description") {
+            this.renderMarkdownPreview(originalValue);
+          }
           this.setEditingState(propertyName, false);
         },
         complete: () => {

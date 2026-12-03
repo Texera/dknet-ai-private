@@ -35,7 +35,6 @@ import org.apache.texera.web.model.websocket.response.{HeartBeatResponse, Modify
     new Type(value = classOf[OperatorStatisticsUpdateEvent]),
     new Type(value = classOf[WebResultUpdateEvent]),
     new Type(value = classOf[ConsoleUpdateEvent]),
-    new Type(value = classOf[CacheStatusUpdateEvent]),
     new Type(value = classOf[CacheUsageUpdateEvent]),
     new Type(value = classOf[CacheEntryUpdateEvent]),
     new Type(value = classOf[PaginatedResultEvent]),

@@ -58,10 +58,8 @@ object ComputingUnitAccess {
       // computing_unit_user_access row. Checked ahead of ownership only because the outcome is
       // the same for the administrator who created it.
       PrivilegeEnum.WRITE
-    } else if (record.value1().equals(uid)) {
-      PrivilegeEnum.WRITE // owner
     } else {
-      Option(record.value2()).getOrElse(PrivilegeEnum.NONE)
+      OwnerAccess.privilege(record.value1().equals(uid), record.value2())
     }
   }
 

@@ -30,13 +30,14 @@ import org.apache.texera.amber.core.storage.model.LakeFSFileDocument.{
 import org.apache.texera.amber.core.storage.util.LakeFSStorageClient
 import org.apache.texera.amber.core.storage.util.dataset.GitVersionControlLocalFileStorage
 
-import java.io.{File, FileOutputStream, FilterInputStream, IOException, InputStream}
+import java.io.{File, FileOutputStream, IOException, InputStream}
 import java.net._
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, Path, Paths, StandardOpenOption}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.{ZipEntry, ZipOutputStream}
 import scala.jdk.CollectionConverters.IteratorHasAsScala
+import scala.util.Using
 import scala.util.control.NonFatal
 
 object LakeFSFileDocument {
@@ -107,44 +108,6 @@ object LakeFSFileDocument {
 }
 
 /**
-  * Fails a read that ends before the length the server declared. HttpURLConnection reports a
-  * connection closed mid-body as an ordinary end of stream, so without this a proxy timeout --
-  * Envoy's 15s default on the MinIO route -- hands the caller a silently truncated file, which a
-  * format reader then rejects as corrupt.
-  */
-private class LengthCheckedInputStream(in: InputStream, expectedLength: Long, what: String)
-    extends FilterInputStream(in) {
-  private var received = 0L
-
-  override def read(): Int = {
-    val byte = super.read()
-    if (byte == -1) checkComplete() else received += 1
-    byte
-  }
-
-  override def read(buffer: Array[Byte], offset: Int, length: Int): Int = {
-    val count = super.read(buffer, offset, length)
-    if (count == -1) checkComplete() else received += count
-    count
-  }
-
-  override def skip(n: Long): Long = {
-    val skipped = super.skip(n)
-    received += skipped
-    skipped
-  }
-
-  override def markSupported(): Boolean = false
-
-  private def checkComplete(): Unit =
-    if (expectedLength >= 0 && received < expectedLength)
-      throw new IOException(
-        s"Download of $what ended after $received of $expectedLength bytes: the connection was " +
-          "closed before the whole file arrived."
-      )
-}
-
-/**
   * A read-only document over a single file stored in a LakeFS repository, addressed by the URI
   * {scheme}:///{repositoryName}/{versionHash}/{fileRelativePath}.
   *
@@ -208,7 +171,8 @@ private[storage] class LakeFSFileDocument(
         getVersionHash(),
         getFileRelativePath()
       )
-      Files.newInputStream(file.toPath)
+      // The SDK saves the object to a temp file; delete it once the caller closes the stream.
+      Files.newInputStream(file.toPath, StandardOpenOption.DELETE_ON_CLOSE)
     }
 
     if (userJwtToken.isEmpty) {
@@ -362,21 +326,10 @@ private[storage] class LakeFSFileDocument(
   private def download(): File = {
     val tempFilePath = Files.createTempFile("versionedFile", ".tmp")
     try {
-      val tempFileStream = new FileOutputStream(tempFilePath.toFile)
-      try {
-        val inputStream = asInputStream()
-        try {
-          val buffer = new Array[Byte](1024)
-
-          // Create an iterator to repeatedly call inputStream.read, and direct buffered data to file
-          Iterator
-            .continually(inputStream.read(buffer))
-            .takeWhile(_ != -1)
-            .foreach(tempFileStream.write(buffer, 0, _))
-        } finally inputStream.close()
-      } finally tempFileStream.close()
+      Using.resources(asInputStream(), Files.newOutputStream(tempFilePath))(_.transferTo(_))
       tempFilePath.toFile
     } catch {
+      // A copy that did not finish is not the file; leaving it would also leak it on disk.
       case e: Throwable =>
         Files.deleteIfExists(tempFilePath)
         throw e
@@ -631,4 +584,42 @@ private[storage] class LakeFSFileDocument(
       openPresigned(presignedUrl, filePath)
     }
   }
+}
+
+/**
+  * Fails a read that ends before the length the server declared. HttpURLConnection reports a
+  * connection closed mid-body as an ordinary end of stream, so without this a proxy that times out
+  * a large presigned download hands the caller a silently truncated file, which a format reader
+  * then rejects as corrupt.
+  *
+  * Extends InputStream rather than FilterInputStream so that skip reads (and counts) through
+  * `read`, and mark/reset stay unsupported instead of rewinding the wrapped stream behind the count.
+  */
+private class LengthCheckedInputStream(in: InputStream, expectedLength: Long, what: String)
+    extends InputStream {
+  private var received = 0L
+
+  override def read(): Int = {
+    val byte = in.read()
+    if (byte == -1) checkComplete() else received += 1
+    byte
+  }
+
+  override def read(buffer: Array[Byte], offset: Int, length: Int): Int = {
+    val count = in.read(buffer, offset, length)
+    if (count == -1) checkComplete() else received += count
+    count
+  }
+
+  override def available(): Int = in.available()
+
+  override def close(): Unit = in.close()
+
+  // An undeclared length is -1, which `received` never falls below, so such streams pass through.
+  private def checkComplete(): Unit =
+    if (received < expectedLength)
+      throw new IOException(
+        s"Download of $what ended after $received of $expectedLength bytes: the connection was " +
+          "closed before the whole file arrived."
+      )
 }

@@ -21,13 +21,11 @@ package org.apache.texera.amber.operator.sklearn.testing
 
 import org.apache.texera.amber.core.tuple.{AttributeType, Schema}
 import org.apache.texera.amber.core.workflow.PortIdentity
-import org.apache.texera.amber.operator.LogicalOp
+import org.apache.texera.amber.operator.OperatorDescSpec
 import org.apache.texera.amber.operator.metadata.OperatorGroupConstants
 import org.apache.texera.amber.util.JSONUtils.objectMapper
-import org.scalatest.flatspec.AnyFlatSpec
-import org.scalatest.matchers.should.Matchers
 
-class SklearnTestingOpDescSpec extends AnyFlatSpec with Matchers {
+class SklearnTestingOpDescSpec extends OperatorDescSpec {
 
   "SklearnTestingOpDesc.operatorInfo" should
     "advertise the name, Sklearn group, and a model/data 2-in 1-out shape" in {
@@ -80,6 +78,18 @@ class SklearnTestingOpDescSpec extends AnyFlatSpec with Matchers {
     code should include(".predict(")
   }
 
+  // Both paths hand predict the frame itself. Asserted as text because the
+  // executor's own block is only ever run inside the engine.
+  it should "keep the feature frame two dimensional in both paths" in {
+    val d = new SklearnTestingOpDesc
+    d.model = "model"
+    d.target = "y"
+    d.generatePythonCode() should include("model.predict(X)")
+    d.generatePythonCode() should not include "squeeze"
+    d.generateStandaloneCode() should include("model.predict(X)")
+    d.generateStandaloneCode() should not include "squeeze"
+  }
+
   // The scores are computed over the rows the model can be applied to, the way
   // COUNT and MIN are computed over the rows that have a value.
   it should "drop rows with missing values before scoring" in {
@@ -96,10 +106,11 @@ class SklearnTestingOpDescSpec extends AnyFlatSpec with Matchers {
     val d = new SklearnTestingOpDesc
     d.model = "model"
     d.target = "y"
-    val code = d.generatePythonCode()
-    code should include("""_fittable = X.select_dtypes(include=["number", "bool"])""")
-    code should include("""print("Ignoring columns an estimator cannot fit:", _ignored)""")
-    code should include("X = _fittable")
+    Seq(d.generatePythonCode(), d.generateStandaloneCode()).foreach { code =>
+      code should include("""_fittable = X.select_dtypes(include=["number", "bool"])""")
+      code should include("""print("Ignoring columns an estimator cannot fit:", _ignored)""")
+      code should include("X = _fittable")
+    }
   }
 
   "SklearnTestingOpDesc" should
@@ -110,9 +121,7 @@ class SklearnTestingOpDescSpec extends AnyFlatSpec with Matchers {
     d.target = "t"
     val json = objectMapper.writeValueAsString(d)
     json should include("\"operatorType\":\"SklearnTesting\"")
-    val restored = objectMapper.readValue(json, classOf[LogicalOp])
-    restored shouldBe a[SklearnTestingOpDesc]
-    val r = restored.asInstanceOf[SklearnTestingOpDesc]
+    val r = restore[SklearnTestingOpDesc](json)
     r.isRegression shouldBe true
     r.model shouldBe "m"
     r.target shouldBe "t"

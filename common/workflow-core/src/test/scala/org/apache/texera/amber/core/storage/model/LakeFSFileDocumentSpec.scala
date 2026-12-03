@@ -90,11 +90,12 @@ class LakeFSFileDocumentSpec
 
   /**
     * Request paths that should declare their full Content-Length but send only half the body, for
-    * this one test. This is what a proxy timeout looks like to the client: Envoy's default 15s on
-    * the MinIO route closed presigned downloads mid-body, and HttpURLConnection reported that as an
-    * ordinary end of stream.
+    * this one test.
     */
   @volatile private var truncating: Set[String] = Set.empty
+
+  /** Request paths that should send their body chunked, with no Content-Length, for this one test. */
+  @volatile private var undeclaredLength: Set[String] = Set.empty
 
   private val repositoryName = "texera-file-doc"
   private val fileName = "records.csv"
@@ -116,8 +117,6 @@ class LakeFSFileDocumentSpec
   private val anyStatPath = s"/api/v1/repositories/$repositoryName/refs/[^/]+/objects/stat"
   private def presignedPath = "/signed-blob/records.csv"
 
-  // Longer than asFile's 1024-byte copy buffer and not a multiple of it (2502 bytes), so the copy
-  // loop runs several times and ends on a short read that must not be padded out to a full buffer.
   private val presignedContent: String = "presigned-payload;" * 139
   // Deliberately different bytes, and a different length, from the presigned payload.
   private val fallbackContent: String = "direct-lakefs-download"
@@ -159,11 +158,12 @@ class LakeFSFileDocumentSpec
         if (uri.getPath.matches(anyStatPath) || failing.contains(uri.getPath)) "application/json"
         else "application/octet-stream"
       exchange.getResponseHeaders.set("Content-Type", contentType)
-      exchange.sendResponseHeaders(status, bytes.length.toLong)
-      if (truncating.contains(uri.getPath))
-        // Closing short of the declared length makes the JDK server drop the connection.
-        exchange.getResponseBody.write(bytes, 0, bytes.length / 2)
-      else exchange.getResponseBody.write(bytes)
+      // The JDK server reads a response length of 0 as "chunked, no Content-Length".
+      val declaredLength = if (undeclaredLength.contains(uri.getPath)) 0L else bytes.length.toLong
+      // Closing short of the declared length makes the JDK server drop the connection.
+      val sentLength = if (truncating.contains(uri.getPath)) bytes.length / 2 else bytes.length
+      exchange.sendResponseHeaders(status, declaredLength)
+      exchange.getResponseBody.write(bytes, 0, sentLength)
     } finally exchange.close()
   }
 
@@ -194,6 +194,7 @@ class LakeFSFileDocumentSpec
     // Downloads are shared JVM-wide, so without this a file one test materialized would be served
     // to the next without any request reaching the stub.
     LakeFSFileDocument.resetSharedDownloads()
+    undeclaredLength = Set.empty
   }
 
   private def hits: List[Hit] = requests.asScala.toList
@@ -210,11 +211,15 @@ class LakeFSFileDocumentSpec
   private def nestedRelativePath: String =
     Paths.get(nestedSegments.head, nestedSegments.tail: _*).toString
 
-  /** Temp files asFile has left on disk, to show a failed download does not leave one behind. */
-  private def versionedTempFiles: Set[String] =
+  /**
+    * Temp files on disk by name prefix: "download-" for the lakeFS SDK's direct downloads,
+    * "versionedFile" for asFile's copies.
+    */
+  private def tempFiles(prefix: String): Set[String] =
     Option(new java.io.File(System.getProperty("java.io.tmpdir")).list())
-      .map(_.filter(_.startsWith("versionedFile")).toSet)
-      .getOrElse(Set.empty)
+      .map(_.toSet)
+      .getOrElse(Set.empty[String])
+      .filter(_.startsWith(prefix))
 
   private def readFully(doc: LakeFSFileDocument): String = {
     val stream = doc.asInputStream()
@@ -413,14 +418,27 @@ class LakeFSFileDocumentSpec
     hits.map(_.path) shouldEqual List(statPath, presignedPath, objectPath)
   }
 
+  it should "delete the temp file a direct lakeFS download writes once the stream is closed" in {
+    failing = Set(statPath)
+    val before = tempFiles("download-")
+
+    readFully(servedDoc()) shouldBe fallbackContent
+
+    (tempFiles("download-") -- before) shouldBe empty
+  }
+
   it should "fail the read, not end it early, when the presigned body stops short" in {
     truncating = Set(presignedPath)
 
-    // The cut arrives after asInputStream has returned, so there is nothing to fall back to; what
-    // matters is that the caller hears about it. Ending the stream quietly is what turned a 1.3 GB
-    // Arrow file into "missing Magic number" with different bytes on every run.
+    // The cut arrives after asInputStream has returned, so there is nothing to fall back to.
     val thrown = intercept[IOException](readFully(servedDoc()))
     thrown.getMessage should include(s"of ${presignedContent.length} bytes")
+  }
+
+  it should "pass a presigned body with no declared length through unchecked" in {
+    undeclaredLength = Set(presignedPath)
+
+    readFully(servedDoc()) shouldBe presignedContent
   }
 
   it should "name the whole nested relative path on both hops, not the file's last segment" in {
@@ -445,9 +463,6 @@ class LakeFSFileDocumentSpec
     val doc = servedDoc()
     val first = doc.asFile()
     try {
-      // The payload is longer than the 1024-byte copy buffer and not a multiple of it, so this
-      // pins the buffered copy loop: writing a whole buffer on the final short read would append
-      // trailing garbage, and stopping after one buffer would truncate.
       new String(Files.readAllBytes(first.toPath), StandardCharsets.UTF_8) shouldBe presignedContent
 
       // Callers hand the File to operator code that opens it more than once, so the document must
@@ -462,15 +477,27 @@ class LakeFSFileDocumentSpec
 
   it should "fail, and leave no partial temp file, when the download is cut short" in {
     truncating = Set(presignedPath)
-    val before = versionedTempFiles
+    val doc = servedDoc()
+    val before = tempFiles("versionedFile")
 
-    intercept[IOException](servedDoc().asFile())
-    versionedTempFiles shouldBe before
+    intercept[IOException](doc.asFile())
+    (tempFiles("versionedFile") -- before) shouldBe empty
 
-    // Nor is the failure remembered: once the connection holds, the same file reads in full.
+    // Nor does the document remember the failure: once the connection holds, it reads in full.
     truncating = Set.empty
-    val file = servedDoc().asFile()
-    new String(Files.readAllBytes(file.toPath), StandardCharsets.UTF_8) shouldBe presignedContent
+    val file = doc.asFile()
+    try {
+      new String(Files.readAllBytes(file.toPath), StandardCharsets.UTF_8) shouldBe presignedContent
+    } finally Files.deleteIfExists(file.toPath)
+  }
+
+  it should "leave no temp file when the download cannot start at all" in {
+    // Both routes refuse, so asInputStream itself throws before any byte is copied.
+    failing = Set(statPath, objectPath)
+    val before = tempFiles("versionedFile")
+
+    an[Exception] should be thrownBy servedDoc().asFile()
+    (tempFiles("versionedFile") -- before) shouldBe empty
   }
 
   it should "download a commit's file once for every document over it" in {

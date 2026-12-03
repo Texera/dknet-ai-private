@@ -45,20 +45,23 @@ import { NzButtonComponent } from "ng-zorro-antd/button";
 import { NgIf, NgFor } from "@angular/common";
 import { MarkdownComponent } from "ngx-markdown";
 import { NzSpinComponent } from "ng-zorro-antd/spin";
-import {
-  NzInputDirective,
-  NzAutosizeDirective,
-  NzInputGroupComponent,
-  NzInputGroupWhitSuffixOrPrefixDirective,
-} from "ng-zorro-antd/input";
+import { NzInputDirective, NzAutosizeDirective } from "ng-zorro-antd/input";
 import { FormsModule } from "@angular/forms";
 import { NzWaveDirective } from "ng-zorro-antd/core/wave";
 import { ReActStepDetailModalComponent } from "../react-step-detail-modal/react-step-detail-modal.component";
 import { NzModalComponent, NzModalContentDirective } from "ng-zorro-antd/modal";
 import { NzTabsComponent, NzTabComponent } from "ng-zorro-antd/tabs";
 import { NzInputNumberComponent } from "ng-zorro-antd/input-number";
-import { NzTagComponent } from "ng-zorro-antd/tag";
-import { NzSwitchComponent } from "ng-zorro-antd/switch";
+
+/** True for a link the browser would load as a page: one that resolves to an http or https address. */
+function isWebLink(href: string): boolean {
+  try {
+    const url = new URL(href, document.baseURI);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 @UntilDestroy()
 @Component({
@@ -85,17 +88,12 @@ import { NzSwitchComponent } from "ng-zorro-antd/switch";
     NzTabsComponent,
     NzTabComponent,
     NzInputNumberComponent,
-    NzTagComponent,
-    NzInputGroupComponent,
-    NzInputGroupWhitSuffixOrPrefixDirective,
-    NzSwitchComponent,
   ],
 })
 export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, OnChanges {
   @Input() agentInfo!: AgentInfo;
   @Input() isActive: boolean = false;
   @ViewChild("messageContainer", { static: false }) messageContainer?: ElementRef;
-  @ViewChild("messageInput", { static: false }) messageInput?: ElementRef;
 
   /** All steps (for timeline rendering) */
   public agentResponses: ReActStep[] = [];
@@ -120,9 +118,6 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
   public settingsToolTimeoutSeconds = 120; // 2 minutes default
   public settingsExecutionTimeoutMinutes = 10; // 10 minutes default
   public settingsMaxSteps = 10; // Default max steps per message
-  public settingsAllowedOperatorTypes: string[] = []; // Allowed operator types for general mode
-  public allAvailableOperatorTypes: Array<{ type: string; description: string }> = []; // All operator types from backend
-  public operatorTypeSearchQuery = ""; // Search filter for operator types
 
   // Track if we disabled auto-persist so we can re-enable it on destroy
   private disabledAutoPersist = false;
@@ -237,13 +232,6 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
     if (this.isActive) {
       this.startWorkflowSubscription();
     }
-
-    // Subscribe to scroll-to-step requests
-    this.agentService.scrollToStep$.pipe(untilDestroyed(this)).subscribe(({ agentId, messageId, stepId }) => {
-      if (agentId === this.agentInfo.id) {
-        this.scrollToStep(messageId, stepId);
-      }
-    });
   }
 
   ngOnChanges(changes: SimpleChanges): void {
@@ -282,7 +270,15 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
       )
       .subscribe(workflow => {
         if (workflow) {
-          this.workflowActionService.reloadWorkflow(workflow, false, false);
+          // A step that reaches the page before the agent's workflow has been fetched carries the
+          // content alone. Reloaded as it came, it made the workspace forget which workflow it had
+          // open: the title went blank and this agent's own tab locked as on another workflow. An
+          // agent bound to the open workflow works on it, so that workflow's id and name stand in.
+          // An agent bound to none keeps what it sent, so its content is not saved over this one.
+          const open = this.workflowActionService.getWorkflowMetadata();
+          const boundWid = this.agentInfo.delegate?.workflowId;
+          const isBoundToOpen = !!boundWid && boundWid === open.wid;
+          this.workflowActionService.reloadWorkflow(isBoundToOpen ? { ...open, ...workflow } : workflow, false, false);
         }
       });
   }
@@ -313,6 +309,16 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
     }
   }
 
+  /** Makes the web links of a rendered message open in a new tab, so a click does not replace the editor. */
+  public openLinksInNewTab(message: HTMLElement): void {
+    message.querySelectorAll<HTMLAnchorElement>("a[href]").forEach(link => {
+      if (isWebLink(link.getAttribute("href") ?? "")) {
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+      }
+    });
+  }
+
   public setHoveredMessage(index: number | null): void {
     // When unhovered (null), automatically revert to latest step
     if (index === null && this.visibleSteps.length > 0) {
@@ -327,11 +333,6 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
   public showResponseDetails(response: ReActStep): void {
     this.selectedResponse = response;
     this.isDetailsModalVisible = true;
-  }
-
-  public closeDetailsModal(): void {
-    this.isDetailsModalVisible = false;
-    this.selectedResponse = null;
   }
 
   public showSystemInfo(): void {
@@ -361,42 +362,11 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
         this.settingsToolTimeoutSeconds = settings.toolTimeoutSeconds ?? 120;
         this.settingsExecutionTimeoutMinutes = settings.executionTimeoutMinutes ?? 10;
         this.settingsMaxSteps = settings.maxSteps ?? 10;
-        this.settingsAllowedOperatorTypes = settings.allowedOperatorTypes ?? [];
-      });
-
-    // Fetch all available operator types
-    this.agentService
-      .getAvailableOperatorTypes(this.agentInfo.id)
-      .pipe(untilDestroyed(this))
-      .subscribe(types => {
-        this.allAvailableOperatorTypes = types.sort((a, b) => a.type.localeCompare(b.type));
       });
   }
 
   public closeSystemInfoModal(): void {
     this.isSystemInfoModalVisible = false;
-  }
-
-  public getToolResult(response: ReActStep, toolCallIndex: number): any {
-    if (!response.toolResults || toolCallIndex >= response.toolResults.length) {
-      return null;
-    }
-    const toolResult = response.toolResults[toolCallIndex];
-    return toolResult.output || toolResult.result || toolResult;
-  }
-
-  public getToolOperatorAccess(
-    response: ReActStep,
-    toolCallIndex: number
-  ): { viewedOperatorIds: string[]; modifiedOperatorIds: string[] } | null {
-    if (!response.operatorAccess) {
-      return null;
-    }
-    return response.operatorAccess.get(toolCallIndex) || null;
-  }
-
-  public hasOperatorAccess(response: ReActStep): boolean {
-    return !!response.operatorAccess && response.operatorAccess.size > 0;
   }
 
   public sendMessage(): void {
@@ -584,22 +554,6 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
   }
 
   /**
-   * Scroll chat messages to a specific step index.
-   */
-  private scrollToMessage(stepIndex: number): void {
-    if (!this.messageContainer) {
-      return;
-    }
-
-    const container = this.messageContainer.nativeElement;
-    const messages = container.querySelectorAll(".message");
-
-    if (stepIndex >= 0 && stepIndex < messages.length) {
-      messages[stepIndex].scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }
-
-  /**
    * Save the max character limit.
    */
   public saveMaxCharLimit(): void {
@@ -672,87 +626,5 @@ export class AgentChatComponent implements OnInit, AfterViewChecked, OnDestroy, 
         next: () => this.notificationService.success("Max steps saved"),
         error: () => {}, // Error already handled by service
       });
-  }
-
-  /**
-   * Toggle an operator type in the allowed list and save.
-   */
-  public toggleOperatorType(operatorType: string, enabled: boolean): void {
-    if (enabled) {
-      if (!this.settingsAllowedOperatorTypes.includes(operatorType)) {
-        this.settingsAllowedOperatorTypes = [...this.settingsAllowedOperatorTypes, operatorType];
-      }
-    } else {
-      this.settingsAllowedOperatorTypes = this.settingsAllowedOperatorTypes.filter(t => t !== operatorType);
-    }
-    this.saveAllowedOperatorTypes();
-  }
-
-  /**
-   * Check if an operator type is enabled (in allowed list).
-   */
-  public isOperatorTypeEnabled(operatorType: string): boolean {
-    return this.settingsAllowedOperatorTypes.includes(operatorType);
-  }
-
-  /**
-   * Enable all operator types.
-   */
-  public enableAllOperatorTypes(): void {
-    this.settingsAllowedOperatorTypes = this.allAvailableOperatorTypes.map(op => op.type);
-    this.saveAllowedOperatorTypes();
-  }
-
-  /**
-   * Deselect all operator types.
-   */
-  public deselectAllOperatorTypes(): void {
-    this.settingsAllowedOperatorTypes = [];
-    this.saveAllowedOperatorTypes();
-  }
-
-  /**
-   * Get filtered operator types based on search query.
-   */
-  public getFilteredOperatorTypes(): Array<{ type: string; description: string }> {
-    if (!this.operatorTypeSearchQuery) {
-      return this.allAvailableOperatorTypes;
-    }
-    const query = this.operatorTypeSearchQuery.toLowerCase();
-    return this.allAvailableOperatorTypes.filter(
-      op => op.type.toLowerCase().includes(query) || op.description.toLowerCase().includes(query)
-    );
-  }
-
-  /**
-   * Save allowed operator types to backend.
-   */
-  private saveAllowedOperatorTypes(): void {
-    this.agentService
-      .updateAgentSettings(this.agentInfo.id, {
-        allowedOperatorTypes: this.settingsAllowedOperatorTypes,
-      })
-      .pipe(untilDestroyed(this))
-      .subscribe({
-        next: () => {
-          const count = this.settingsAllowedOperatorTypes.length;
-          this.notificationService.success(count === 0 ? "All operators enabled" : `${count} operators enabled`);
-        },
-        error: () => {},
-      });
-  }
-
-  /**
-   * Scroll to a specific step in the chat by messageId and stepId.
-   */
-  private scrollToStep(messageId: string, stepId: number): void {
-    // Find the step index in visibleSteps
-    const stepIndex = this.visibleSteps.findIndex(step => step.messageId === messageId && step.stepId === stepId);
-
-    if (stepIndex >= 0) {
-      this.scrollToMessage(stepIndex);
-      // Highlight the message briefly
-      this.setHoveredMessage(stepIndex);
-    }
   }
 }

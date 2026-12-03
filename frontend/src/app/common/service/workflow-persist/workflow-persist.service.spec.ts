@@ -24,13 +24,11 @@ import {
   WORKFLOW_BASE_URL,
   WORKFLOW_ID_URL,
   WORKFLOW_OWNER_URL,
-  WORKFLOW_SEARCH_URL,
   WORKFLOW_PERSIST_URL,
   WORKFLOW_CREATE_URL,
   WORKFLOW_DUPLICATE_URL,
   WORKFLOW_DELETE_URL,
   WORKFLOW_SET_DEFAULT_VIEW_URL,
-  WORKFLOW_LIST_URL,
   WORKFLOW_UPDATENAME_URL,
   WORKFLOW_UPDATEDESCRIPTION_URL,
   WORKFLOW_OWNER_NAME,
@@ -44,7 +42,6 @@ import { Workflow, WorkflowContent } from "../../type/workflow";
 import { AppSettings } from "../../app-setting";
 import { DashboardWorkflow } from "../../../dashboard/type/dashboard-workflow.interface";
 import { DefaultView } from "../../../dashboard/type/workflow-metadata.interface";
-import { SearchFilterParameters, toQueryStrings } from "../../../dashboard/type/search-filter-parameters";
 import { NotificationService } from "../notification/notification.service";
 import { WorkflowActionService } from "../../../workspace/service/workflow-graph/model/workflow-action.service";
 import { last } from "rxjs/operators";
@@ -144,33 +141,6 @@ describe("WorkflowPersistService", () => {
     req.flush(["alice@example.com", "bob@example.com"]);
 
     expect(result).toEqual(["alice@example.com", "bob@example.com"]);
-  });
-
-  it("searchWorkflows issues a GET to the search url and maps each entry", () => {
-    const params: SearchFilterParameters = {
-      createDateStart: null,
-      createDateEnd: null,
-      modifiedDateStart: null,
-      modifiedDateEnd: null,
-      owners: [],
-      ids: [],
-      operators: [],
-    };
-    const keywords = ["test"];
-    const entry = { workflow: { wid: 1, name: "w", content: '{"operators":[]}' } } as unknown as DashboardWorkflow;
-
-    let result: DashboardWorkflow[] | undefined;
-    service.searchWorkflows(keywords, params).subscribe(r => (result = r));
-
-    const req = httpTestingController.expectOne(`${API}/${WORKFLOW_SEARCH_URL}?${toQueryStrings(keywords, params)}`);
-    expect(req.request.method).toBe("GET");
-    req.flush([entry]);
-
-    expect(result?.length).toBe(1);
-    // the mapping adds a `dashboardWorkflowEntry`; parseWorkflowInfo mutates the shared workflow
-    // in place, so the entry's own `workflow.content` is parsed too.
-    expect(result?.[0]).toHaveProperty("dashboardWorkflowEntry");
-    expect(result?.[0]?.workflow?.content).toEqual({ operators: [] });
   });
 
   describe("uncovered persist/retrieve/duplicate/delete endpoints", () => {
@@ -307,6 +277,21 @@ describe("WorkflowPersistService", () => {
 
         expect(result?.name).toBe("old");
       });
+
+      it("leaves the response alone when the page was cleared while its save was out", () => {
+        // clearWorkflow puts the default metadata back, so the page holds the default id like a
+        // just-created workflow does; the save went out with the real id, which tells them apart.
+        currentMetadata = { wid: 0, name: "Untitled Workflow", description: undefined };
+        let result: Workflow | undefined;
+        service.persistWorkflow(wf("old")).subscribe(w => (result = w));
+
+        httpTestingController
+          .expectOne(`${API}/${WORKFLOW_PERSIST_URL}`)
+          .flush({ wid: 9, name: "old", description: "d1", content: "{}" });
+
+        expect(result?.name).toBe("old");
+        expect(result?.description).toBe("d1");
+      });
     });
 
     describe("whenSavesDrained", () => {
@@ -333,6 +318,44 @@ describe("WorkflowPersistService", () => {
           .expectOne(`${API}/${WORKFLOW_PERSIST_URL}`)
           .flush({ wid: 9, name: "second", content: "{}" });
         expect(emitted).toBe(true);
+      });
+
+      it("answers a caller asking from its own save's complete callback once the save queued behind has too", () => {
+        // How the Form View hand-over uses it: its save completes, it asks there, and a rename's save
+        // queued behind must have answered before it is told the queue is drained.
+        let emitted = false;
+        service.persistWorkflow(wf("switch")).subscribe({
+          complete: () => service.whenSavesDrained().subscribe(() => (emitted = true)),
+        });
+        service.persistWorkflow(wf("rename")).subscribe();
+
+        httpTestingController
+          .expectOne(`${API}/${WORKFLOW_PERSIST_URL}`)
+          .flush({ wid: 9, name: "switch", content: "{}" });
+        expect(emitted).toBe(false); // asked, and the rename's save is still out
+
+        httpTestingController
+          .expectOne(`${API}/${WORKFLOW_PERSIST_URL}`)
+          .flush({ wid: 9, name: "rename", content: "{}" });
+        expect(emitted).toBe(true);
+      });
+
+      it("answers a call once: a later drain does not reach a caller answered already", () => {
+        // The hand-over's subscription outlives a refused navigation; a drain caused by some later
+        // save must not run its callback again and route without a click.
+        let emissions = 0;
+        service.persistWorkflow(wf("first")).subscribe();
+        service.whenSavesDrained().subscribe(() => emissions++);
+        httpTestingController
+          .expectOne(`${API}/${WORKFLOW_PERSIST_URL}`)
+          .flush({ wid: 9, name: "first", content: "{}" });
+        expect(emissions).toBe(1);
+
+        service.persistWorkflow(wf("second")).subscribe();
+        httpTestingController
+          .expectOne(`${API}/${WORKFLOW_PERSIST_URL}`)
+          .flush({ wid: 9, name: "second", content: "{}" });
+        expect(emissions).toBe(1);
       });
 
       it("counts a failed save as done, so a failure does not hold the drain forever", () => {
@@ -446,21 +469,6 @@ describe("WorkflowPersistService", () => {
 
       httpTestingController.expectOne(`${API}/${WORKFLOW_DUPLICATE_URL}`).flush([]);
       expect(emitted).toBe(false);
-    });
-
-    it("retrieveWorkflowsBySessionUser GETs the list url and maps each entry", () => {
-      const entry = { workflow: { wid: 1, name: "w", content: '{"operators":[]}' } } as unknown as DashboardWorkflow;
-
-      let result: DashboardWorkflow[] | undefined;
-      service.retrieveWorkflowsBySessionUser().subscribe(r => (result = r));
-
-      const req = httpTestingController.expectOne(`${API}/${WORKFLOW_LIST_URL}`);
-      expect(req.request.method).toBe("GET");
-      req.flush([entry]);
-
-      expect(result?.length).toBe(1);
-      expect(result?.[0]).toHaveProperty("dashboardWorkflowEntry");
-      expect(result?.[0]?.workflow?.content).toEqual({ operators: [] });
     });
 
     it("deleteWorkflow POSTs the wids to the delete url", () => {

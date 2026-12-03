@@ -64,7 +64,7 @@ class CloudMapperSourceOpDesc extends PythonSourceOperatorDescriptor {
     val pythonFastaFiles = (referenceGenome :: additionalReferenceGenomes)
       .flatMap(_.fastAFiles)
       .map(file => {
-        val fileUri = FileResolver.resolve(file)
+        val fileUri = resolveFile(file)
         val fileDocument = DocumentFactory.openReadonlyDocument(fileUri, isDirectory = false)
         val fastAFilePath = fileDocument.asFile().getAbsolutePath
         s"open(r'$fastAFilePath', 'rb')"
@@ -76,7 +76,7 @@ class CloudMapperSourceOpDesc extends PythonSourceOperatorDescriptor {
       .find(_.referenceGenome == ReferenceGenomeEnum.MY_REFERENCE)
       .flatMap(_.gtfFile)
       .map(file => {
-        val fileUri = FileResolver.resolve(file)
+        val fileUri = resolveFile(file)
         val fileDocument = DocumentFactory.openReadonlyDocument(fileUri, isDirectory = false)
         val gtfFilePath = fileDocument.asFile().getAbsolutePath
         s"open(r'$gtfFilePath', 'rb')"
@@ -240,4 +240,10 @@ class CloudMapperSourceOpDesc extends PythonSourceOperatorDescriptor {
   def getOutputSchemas(inputSchemas: Map[PortIdentity, Schema]): Map[PortIdentity, Schema] = {
     Map(operatorInfo.outputPorts.head.id -> sourceSchema())
   }
+
+  // Upstream removed FileResolver.resolve (and its local-path fallback); keep accepting
+  // already-resolved URIs and resolve dataset paths without a user scope, as before.
+  private def resolveFile(file: String): java.net.URI =
+    if (FileResolver.isFileResolved(file)) new java.net.URI(file)
+    else FileResolver.resolveVersionedResource(file)
 }

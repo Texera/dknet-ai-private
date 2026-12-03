@@ -32,7 +32,15 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-{{ .Values.agentService.name }}
+      {{- $annotations := include "texera.annotations" (dict "root" $ "annotations" .Values.agentService.podAnnotations) }}
+      {{- if $annotations }}
+      annotations:
+        {{- $annotations | nindent 8 }}
+      {{- end }}
     spec:
+      {{- if .Values.global.texeraMicroServiceRuntimeClass }}
+      runtimeClassName: {{ .Values.global.texeraMicroServiceRuntimeClass | quote }}
+      {{- end }}
       containers:
         - name: {{ .Values.agentService.name }}
           image: {{ .Values.texera.imageRegistry }}/{{ .Values.agentService.imageName }}:{{ .Values.texera.imageTag }}
@@ -42,6 +50,28 @@ spec:
           env:
             - name: PORT
               value: "{{ .Values.agentService.service.port }}"
+            # Dashboard service: workflow CRUD + operator metadata.
+            - name: TEXERA_DASHBOARD_SERVICE_ENDPOINT
+              value: http://{{ .Values.webserver.name }}-svc:{{ .Values.webserver.service.port }}
+            # LLM gateway: access-control-service serves /api/chat and /api/models,
+            # forwarding to LiteLLM (mirrors the single-node nginx routing).
+            - name: LLM_ENDPOINT
+              value: http://{{ .Values.accessControlService.name }}-svc:{{ .Values.accessControlService.service.port }}
+            - name: WORKFLOW_COMPILING_SERVICE_ENDPOINT
+              value: http://{{ .Values.workflowCompilingService.name }}-svc:{{ .Values.workflowCompilingService.service.port }}
+            # Per-computing-unit execution endpoint; "{cuid}" is substituted with the
+            # computing unit id at request time.
+            - name: EXECUTION_ENDPOINT_TEMPLATE
+              value: http://computing-unit-{cuid}.{{ .Values.workflowComputingUnitPool.name }}-svc.{{ .Values.workflowComputingUnitPool.namespace }}.svc.cluster.local:{{ .Values.workflowComputingUnitPool.service.port }}
+            # The secret the dashboard service signs login tokens with: the agent
+            # service verifies every token with it, so it must be the same value.
+            {{- range .Values.texeraEnvVars }}
+            {{- if eq .name "AUTH_JWT_SECRET" }}
+            - name: {{ .name }}
+              value: "{{ .value }}"
+            {{- end }}
+            {{- end }}
+            # Fork (dknet): legacy endpoint variables still set on the live deployment.
             - name: API_ENDPOINT
               value: http://{{ .Values.webserver.name }}-svc:{{ .Values.webserver.service.port }}
             - name: OPERATOR_METADATA_ENDPOINT
@@ -56,8 +86,6 @@ spec:
               value: http://{{ .Values.workflowComputingUnitManager.name }}-svc:{{ .Values.workflowComputingUnitManager.service.port }}
             - name: CONFIG_ENDPOINT
               value: http://{{ .Values.configService.name }}-svc:{{ .Values.configService.service.port }}
-            - name: EXECUTION_ENDPOINT_TEMPLATE
-              value: http://computing-unit-{cuid}.{{ .Values.workflowComputingUnitPool.name }}-svc.{{ .Values.workflowComputingUnitPool.namespace }}.svc.cluster.local:{{ .Values.workflowComputingUnitPool.service.port }}
             - name: WS_ENDPOINT
               value: ws://{{ .Release.Name }}-dynamic-backend
             - name: LLM_API_KEY

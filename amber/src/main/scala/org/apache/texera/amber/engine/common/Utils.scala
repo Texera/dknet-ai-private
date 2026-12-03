@@ -169,7 +169,7 @@ object Utils extends LazyLogging {
       case WorkflowAggregatedState.FAILED               => 4
       case WorkflowAggregatedState.KILLED               => 5
       case WorkflowAggregatedState.COMPLETED_FROM_CACHE => 6
-      case other                                        => -1
+      case _                                            => -1
     }
   }
 
@@ -177,9 +177,6 @@ object Utils extends LazyLogging {
     lock.lock()
     try {
       instructions
-    } catch {
-      case e: Throwable =>
-        throw e
     } finally {
       lock.unlock()
     }

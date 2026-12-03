@@ -47,6 +47,10 @@ class KubernetesClient(
   private val namespace: String = KubernetesConfig.computeUnitPoolNamespace
   private val podNamePrefix = KubernetesConfig.computeUnitPodNamePrefix
 
+  // The unit's own container. A pod can carry others, such as a Linkerd proxy sidecar, so
+  // usage and limits are read from this one by name.
+  val ComputeUnitContainerName: String = "computing-unit-master"
+
   def generatePodURI(cuid: Int): String = {
     s"${generatePodName(cuid)}.${KubernetesConfig.computeUnitServiceName}.$namespace.svc.cluster.local:${KubernetesConfig.computeUnitPortNumber}"
   }
@@ -62,26 +66,25 @@ class KubernetesClient(
   }
 
   /**
-    * Phase of every pod in the namespace, keyed by pod name, in one call — so a bulk listing
-    * avoids a per-unit lookup. Unfiltered so callers can test a unit's presence by its pod-name
-    * key; a pod with no status yet maps to a `null` phase but still appears.
+    * Status snapshot of every pod in the namespace, keyed by pod name, in one call — so a bulk
+    * listing avoids a per-unit lookup. Unfiltered so callers can test a unit's presence by its
+    * pod-name key; a pod with no status yet maps to an empty snapshot but still appears.
     */
-  def getAllPodPhases: Map[String, String] =
-    phasesByPodName(client.pods().inNamespace(namespace).list().getItems.asScala)
+  def getAllPodStatusSnapshots: Map[String, PodStatusSnapshot] =
+    snapshotsByPodName(client.pods().inNamespace(namespace).list().getItems.asScala)
 
-  /** Pure fabric8 -> map transform: a pod with no status yet maps to a `null` phase. */
-  private[util] def phasesByPodName(pods: Iterable[Pod]): Map[String, String] =
+  /** Pure fabric8 -> map transform; the per-pod extraction is [[PodStatusSnapshot.fromPod]]. */
+  private[util] def snapshotsByPodName(pods: Iterable[Pod]): Map[String, PodStatusSnapshot] =
     pods
-      .map(pod => pod.getMetadata.getName -> Option(pod.getStatus).map(_.getPhase).orNull)
+      .map(pod => pod.getMetadata.getName -> PodStatusSnapshot.fromPod(pod))
       .toMap
 
-  // Flatten a pod's per-container resource usage into a single metric -> value map.
+  // The computing unit container's resource usage as a metric -> value map.
   private def containerUsage(podMetrics: PodMetrics): Map[String, String] =
-    podMetrics.getContainers.asScala.flatMap { container =>
-      container.getUsage.asScala.map {
-        case (metric, value) => metric -> value.toString
-      }
-    }.toMap
+    podMetrics.getContainers.asScala
+      .find(_.getName == ComputeUnitContainerName)
+      .map(_.getUsage.asScala.map { case (metric, value) => metric -> value.toString }.toMap)
+      .getOrElse(Map.empty)
 
   /** Pure fabric8 -> map transform over the raw per-pod metrics items. */
   private[util] def metricsByPodName(
@@ -100,6 +103,25 @@ class KubernetesClient(
   def getAllPodMetrics: Map[String, Map[String, String]] =
     metricsByPodName(fetchPodMetricsItems())
 
+  /**
+    * Needs the chart's cluster-capacity ClusterRole, since nodes and every namespace's pods are
+    * cluster-scoped. The API server drops finished pods so they are not shipped, and
+    * `ClusterCapacity` skips them too.
+    */
+  def getClusterCapacity: ClusterCapacity =
+    ClusterCapacity.fromNodesAndPods(
+      client.nodes().list().getItems.asScala,
+      client
+        .pods()
+        .inAnyNamespace()
+        .withoutField("status.phase", "Succeeded")
+        .withoutField("status.phase", "Failed")
+        .list()
+        .getItems
+        .asScala,
+      KubernetesConfig.gpuResourceKey
+    )
+
   def getPodMetrics(cuid: Int): Map[String, String] = {
     val targetPodName = generatePodName(cuid)
     fetchPodMetricsItems()
@@ -113,12 +135,13 @@ class KubernetesClient(
   def getPodLimits(cuid: Int): Map[String, String] = {
     getPodByName(generatePodName(cuid))
       .flatMap { pod =>
-        pod.getSpec.getContainers.asScala.headOption.map { container =>
-          val limitsMap = container.getResources.getLimits.asScala.map {
-            case (key, value) => key -> value.toString
-          }.toMap
+        pod.getSpec.getContainers.asScala.find(_.getName == ComputeUnitContainerName).map {
+          container =>
+            val limitsMap = container.getResources.getLimits.asScala.map {
+              case (key, value) => key -> value.toString
+            }.toMap
 
-          limitsMap
+            limitsMap
         }
       }
       .getOrElse(Map.empty[String, String])
@@ -292,9 +315,19 @@ class KubernetesClient(
       .endMetadata()
       .withNewSpec()
 
-    // Only add runtimeClassName when using NVIDIA GPU
-    if (gpuLimit != "0" && gpuKey.contains("nvidia")) {
-      specBuilder.withRuntimeClassName("nvidia")
+    // A configured runtime class wins. Without one, a GPU unit on an NVIDIA resource keeps the
+    // "nvidia" runtime class the fork's GPU nodes rely on.
+    val runtimeClassOpt: Option[String] = if (gpuLimit != "0") {
+      sys.env
+        .get("KUBERNETES_COMPUTING_UNIT_RUNTIME_CLASS_GPU")
+        .filter(_.nonEmpty)
+        .orElse(if (gpuKey.contains("nvidia")) Some("nvidia") else None)
+    } else {
+      sys.env.get("KUBERNETES_COMPUTING_UNIT_RUNTIME_CLASS_CPU").filter(_.nonEmpty)
+    }
+
+    runtimeClassOpt.foreach { runtimeClass =>
+      specBuilder.withRuntimeClassName(runtimeClass)
     }
 
     // Pin by node label only when the model has no resource of its own. A label names the
@@ -311,7 +344,7 @@ class KubernetesClient(
     // Add main computing unit container
     val containerBuilder = specBuilder
       .addNewContainer()
-      .withName("computing-unit-master")
+      .withName(ComputeUnitContainerName)
       .withImage(curatedImage.getOrElse(KubernetesConfig.computeUnitImageName))
       .withImagePullPolicy(KubernetesConfig.computingUnitImagePullPolicy)
       .addNewPort()

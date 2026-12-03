@@ -23,7 +23,9 @@ import {
   Component,
   ElementRef,
   EventEmitter,
+  inject,
   Input,
+  NgZone,
   OnDestroy,
   Output,
   ViewChild,
@@ -32,7 +34,7 @@ import {
   DatasetFileNode,
   getRelativePathFromDatasetFileNode,
 } from "../../../../../../common/type/datasetVersionFileTree";
-import { ITreeOptions, TREE_ACTIONS, TreeModule } from "@ali-hm/angular-tree-component";
+import { ITreeOptions, KEYS, TREE_ACTIONS, TreeModule } from "@ali-hm/angular-tree-component";
 import { NgIf } from "@angular/common";
 import { ɵNzTransitionPatchDirective } from "ng-zorro-antd/core/transition-patch";
 import { NzIconDirective } from "ng-zorro-antd/icon";
@@ -75,6 +77,9 @@ function countNodes(nodes: DatasetFileNode[]): number {
   ],
 })
 export class UserDatasetVersionFiletreeComponent implements AfterViewInit, OnDestroy {
+  private ngZone = inject(NgZone);
+  private resizeObserver?: ResizeObserver;
+
   @Input()
   public isTreeNodeDeletable: boolean = false;
 
@@ -87,12 +92,8 @@ export class UserDatasetVersionFiletreeComponent implements AfterViewInit, OnDes
     const newHeight = this.computeContainerHeightPx();
     if (newHeight !== this.fileTreeContainerHeightPx) {
       this.fileTreeContainerHeightPx = newHeight;
-      // The tree measures its viewport once after init and again only on
-      // scroll, so a height change must trigger a re-measure (delayed past
-      // the throttle) — otherwise a tree that starts empty stays blank. For
-      // the same reason, a host that creates this component hidden must call
-      // tree.sizeChanged() on reveal.
-      setTimeout(() => this.tree?.sizeChanged(), TREE_VIEWPORT_REMEASURE_DELAY_MS);
+      // The tree re-measures its viewport only on scroll.
+      this.remeasureViewport();
     }
   }
   public get fileTreeNodes(): DatasetFileNode[] {
@@ -103,12 +104,37 @@ export class UserDatasetVersionFiletreeComponent implements AfterViewInit, OnDes
   @Input()
   public isExpandAllAfterViewInit = false;
 
-  @ViewChild("tree") tree: any;
-  @ViewChild("fileTreeContainer") private fileTreeContainer?: ElementRef<HTMLElement>;
+  // Whether a file in this tree is an answer the host can take. A host that browses the files of a
+  // version without holding one (the dataset picker in version mode, the model picker) leaves
+  // nothing for a click to mean, and a highlighted row there would promise a pick that is never
+  // made. Defaults to true, which is what every host that never binds it gets.
+  @Input()
+  public isFileSelectable = true;
 
-  // Set once the container has actually been laid out with a non-zero height.
-  private viewportMeasured = false;
-  private containerResizeObserver?: ResizeObserver;
+  // One handler for a click and for Enter/Space on the focused node: the library maps the keys to
+  // TOGGLE_ACTIVE by default, which would strip the highlight off the picked file, or mark a file
+  // the host never heard of.
+  private readonly activateOrExpand = (tree: any, node: any, $event: any): void => {
+    // A key can arrive with no node: any mouse action, a hover included, focuses the tree, and
+    // only a file click also focuses a node, so Enter after hovering a row or opening a folder
+    // dispatches with null. The library's own key actions guard the same way.
+    if (!node) {
+      return;
+    }
+    if (node.hasChildren) {
+      TREE_ACTIONS.TOGGLE_EXPANDED(tree, node, $event);
+    } else if (this.isFileSelectable) {
+      // Overriding the library's click replaced its default (TOGGLE_ACTIVE) with the emit alone,
+      // so the tree never had an active node and the clicked row looked like every other.
+      // ACTIVATE rather than TOGGLE_ACTIVE: a second click on the picked file leaves it
+      // highlighted, since the selection it emits stands either way.
+      TREE_ACTIONS.ACTIVATE(tree, node, $event);
+      this.selectedTreeNode.emit(node.data);
+    }
+  };
+
+  @ViewChild("tree") tree: any;
+  @ViewChild("container") container?: ElementRef<HTMLElement>;
 
   @Output()
   setCoverImage = new EventEmitter<string>();
@@ -129,15 +155,8 @@ export class UserDatasetVersionFiletreeComponent implements AfterViewInit, OnDes
     useVirtualScroll: true,
     nodeHeight: this.TREE_NODE_HEIGHT_PX,
     actionMapping: {
-      mouse: {
-        click: (tree: any, node: any, $event: any) => {
-          if (node.hasChildren) {
-            TREE_ACTIONS.TOGGLE_EXPANDED(tree, node, $event);
-          } else {
-            this.selectedTreeNode.emit(node.data);
-          }
-        },
-      },
+      mouse: { click: this.activateOrExpand },
+      keys: { [KEYS.ENTER]: this.activateOrExpand, [KEYS.SPACE]: this.activateOrExpand },
     },
   };
 
@@ -157,40 +176,19 @@ export class UserDatasetVersionFiletreeComponent implements AfterViewInit, OnDes
     if (this.isExpandAllAfterViewInit) {
       this.tree.treeModel.expandAll();
     }
-    this.observeContainerForFirstLayout();
+    // Re-measure once a tree created hidden, e.g. in an inactive tab, is shown.
+    if (this.container) {
+      this.resizeObserver = new ResizeObserver(() => this.ngZone.run(() => this.remeasureViewport()));
+      this.resizeObserver.observe(this.container.nativeElement);
+    }
   }
 
   ngOnDestroy(): void {
-    this.containerResizeObserver?.disconnect();
+    this.resizeObserver?.disconnect();
   }
 
-  /**
-   * `useVirtualScroll` renders only the rows it believes fall inside a measured
-   * viewport, and the tree measures that viewport once after init. A host that
-   * reveals this component asynchronously -- an `nz-collapse-panel` animating
-   * open, a tab becoming active -- is still zero-height at that moment, so every
-   * row is culled and the tree stays blank even though the data arrived. The
-   * fixed re-measure timer in the `fileTreeNodes` setter can lose the same race.
-   *
-   * Watching the container instead of guessing a delay: the first time it has a
-   * real height, re-measure. Cheap, and it covers every host.
-   */
-  private observeContainerForFirstLayout(): void {
-    const container = this.fileTreeContainer?.nativeElement;
-    if (!container || typeof ResizeObserver === "undefined") {
-      return;
-    }
-    this.containerResizeObserver = new ResizeObserver(() => {
-      const hasLayout = container.clientHeight > 0 && container.clientWidth > 0;
-      if (hasLayout && !this.viewportMeasured) {
-        this.viewportMeasured = true;
-        this.tree?.sizeChanged();
-      } else if (!hasLayout) {
-        // Hidden again (panel collapsed); re-measure next time it is revealed.
-        this.viewportMeasured = false;
-      }
-    });
-    this.containerResizeObserver.observe(container);
+  private remeasureViewport(): void {
+    setTimeout(() => this.tree?.sizeChanged(), TREE_VIEWPORT_REMEASURE_DELAY_MS);
   }
 
   isImageFile(fileName: string): boolean {

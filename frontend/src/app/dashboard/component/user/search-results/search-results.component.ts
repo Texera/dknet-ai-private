@@ -19,7 +19,6 @@
 
 import { Component, EventEmitter, Input, Output, TemplateRef } from "@angular/core";
 import { DashboardEntry } from "../../../type/dashboard-entry";
-import { UserService } from "../../../../common/service/user/user.service";
 import { NzCardComponent } from "ng-zorro-antd/card";
 import { ɵɵCdkVirtualScrollViewport, ɵɵCdkFixedSizeVirtualScroll } from "@angular/cdk/overlay";
 import { NzListComponent } from "ng-zorro-antd/list";
@@ -59,10 +58,7 @@ export class SearchResultsComponent {
   entries: ReadonlyArray<DashboardEntry> = [];
   private resetCounter = 0;
   @Input() isPrivateSearch = false;
-  @Input() showResourceTypes = false;
-  @Input() public pid: number = 0;
   @Input() editable = false;
-  @Input() searchKeywords: string[] = [];
   @Input() currentUid: number | undefined;
   @Input() viewMode: SearchResultsViewMode = "list";
   /** Template rendered for each entry in card mode; receives the entry via $implicit. */
@@ -74,12 +70,6 @@ export class SearchResultsComponent {
   @Output() modified = new EventEmitter<DashboardEntry>();
   @Output() notifyWorkflow = new EventEmitter<void>();
   @Output() refresh = new EventEmitter<void>();
-
-  constructor(private userService: UserService) {}
-
-  getUid(): number | undefined {
-    return this.userService.getCurrentUser()?.uid;
-  }
 
   reset(loadMoreFunction: LoadMoreFunction): void {
     this.entries = [];

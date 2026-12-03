@@ -175,6 +175,17 @@
         <sqlFile path="sql/updates/52.sql"/>
     </changeSet>
 
+    <!-- Upstream 51 (renumbered to 53 in the fork, whose 51/52 were already taken):
+         record why a computing unit was terminated and index workflow_executions.cuid -->
+    <changeSet id="53" author="yrenat">
+        <sqlFile path="sql/updates/53.sql"/>
+    </changeSet>
+
+    <!-- Upstream 52 (renumbered to 54 in the fork): record each result port's output mode and row count -->
+    <changeSet id="54" author="mengw15">
+        <sqlFile path="sql/updates/54.sql"/>
+    </changeSet>
+
     <!-- example changeSet
     <changeSet id="1" author="author">
         <sqlFile path="sql/updates/1.sql"/>

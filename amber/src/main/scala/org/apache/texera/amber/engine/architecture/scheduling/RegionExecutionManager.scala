@@ -19,8 +19,9 @@
 
 package org.apache.texera.amber.engine.architecture.scheduling
 
-import org.apache.pekko.pattern.gracefulStop
 import com.twitter.util.{Future, JavaTimer, Promise, Return, Throw, Timer}
+import org.apache.pekko.pattern.gracefulStop
+import org.apache.texera.amber.core.WorkflowRuntimeException
 import org.apache.texera.amber.core.state.State
 import org.apache.texera.amber.core.storage.{DocumentFactory, RepositoryMountManager, VFSURIFactory}
 import org.apache.texera.amber.core.virtualidentity.ActorVirtualIdentity
@@ -30,6 +31,7 @@ import org.apache.texera.amber.engine.architecture.common.{
   PekkoActorService,
   ExecutorDeployment
 }
+import org.apache.texera.amber.engine.architecture.coordinator.Coordinator
 import org.apache.texera.amber.engine.architecture.coordinator.execution.{
   OperatorExecution,
   RegionExecution,
@@ -79,12 +81,19 @@ object RegionExecutionManager {
 
   // Terminating a region is deterministic: `EndWorker` plus `gracefulStop` either succeed, or the
   // engine has a bug that retrying cannot fix. Retries therefore only ride out a transient
-  // failure. With `Utils.retry`'s doubling backoff, 4 attempts from a 200ms base wait
-  // 200 + 400 + 800 ms = 1.4s in the worst case, where the former 150 attempts at a flat 200ms
-  // held a whole region's teardown for ~30s before the failure surfaced.
+  // failure. With `Utils.retry`'s doubling backoff and a 6s timeout per attempt
+  // (5s gracefulStop + 1s drain allowance), 4 attempts take ~25.4s
+  // in the worst case (4 × 6s + 1.4s backoff), compared with the former
+  // 150 attempts at a flat 200ms, which held a whole region's teardown for ~30s before failure.
   private[scheduling] val DefaultMaxTerminationAttempts: Int = 4
 
   private[scheduling] val DefaultKillRetryBaseBackoffMs: Long = 200L
+
+  private[scheduling] val DefaultGracefulStopTimeoutMs: Long = 5000L
+  private[scheduling] val DefaultTerminationDrainAllowanceMs: Long = 1000L
+
+  private[scheduling] val DefaultTerminationTimeoutMs: Long =
+    DefaultGracefulStopTimeoutMs + DefaultTerminationDrainAllowanceMs
 }
 
 /**
@@ -127,6 +136,7 @@ class RegionExecutionManager(
     maxTerminationAttempts: Int = RegionExecutionManager.DefaultMaxTerminationAttempts,
     killRetryBaseBackoffMs: Long = RegionExecutionManager.DefaultKillRetryBaseBackoffMs,
     killRetryTimer: Timer = new JavaTimer(true),
+    terminationTimeoutMs: Long = RegionExecutionManager.DefaultTerminationTimeoutMs,
     // Loop bookkeeping addresses (Loop Start logical op id -> its input
     // port's BASE materialization URI), shipped to every worker in
     // InitializeExecutorRequest. See WorkflowExecutionManager.loopStartPortUris.
@@ -197,7 +207,8 @@ class RegionExecutionManager(
     resourceConfig.portConfigs.collect {
       case (gpid, cfg: OutputPortConfig) =>
         val storageUri = VFSURIFactory.resultURI(cfg.storageURIBase)
-        asyncRPCClient.sendToClient(OperatorPortResultUriAvailable(gpid, storageUri))
+        val mode = region.getOperator(gpid.opId).outputPorts(gpid.portId)._1.mode
+        asyncRPCClient.sendToClient(OperatorPortResultUriAvailable(gpid, storageUri, mode))
     }
   }
 
@@ -254,7 +265,9 @@ class RegionExecutionManager(
   }
 
   private def terminateWorkers(regionExecution: RegionExecution) = {
-    // 1. Send EndWorkers to every worker
+    implicit val timer: Timer = killRetryTimer
+    val killTimeout = com.twitter.util.Duration.fromMilliseconds(terminationTimeoutMs)
+    // 1. Send EndWorkers to every worker.
     val endWorkerRequests =
       regionExecution.getAllOperatorExecutions.flatMap {
         case (_, opExec) =>
@@ -264,41 +277,52 @@ class RegionExecutionManager(
           }
       }.toSeq
 
-    val endWorkerFuture: Future[Unit] =
-      Future.collect(endWorkerRequests).unit
+    val terminationAttempt =
+      Future
+        .collect(endWorkerRequests)
+        .unit
+        .flatMap { _ =>
+          // 2. Only send GracefulStops after all EndWorkers have succeeded.
+          val gracefulStopRequests =
+            regionExecution.getAllOperatorExecutions.flatMap {
+              case (_, opExec) =>
+                opExec.getWorkerIds.map { workerId =>
+                  val actorRef = actorRefService.getActorRef(workerId)
+                  gracefulStop(
+                    actorRef,
+                    ScalaDuration(
+                      RegionExecutionManager.DefaultGracefulStopTimeoutMs,
+                      TimeUnit.MILLISECONDS
+                    )
+                  ).asTwitter()
+                }
+            }.toSeq
 
-    // 2. Send GracefulStops only after 1 has finished
-    val gracefulStopRequests: Future[Unit] =
-      endWorkerFuture.flatMap { _ =>
-        val gracefulStops =
-          regionExecution.getAllOperatorExecutions.flatMap {
-            case (_, opExec) =>
-              opExec.getWorkerIds.map { workerId =>
-                val actorRef = actorRefService.getActorRef(workerId)
-                // Remove the actorRef so that no other actors can find the worker and send messages.
-                actorRefService.removeActorRef(workerId)
-                // Restarted regions reuse actorId. Remove stale control channels so the
-                // coordinator does not reuse old control-message sequence numbers for new workers.
-                asyncRPCClient.inputGateway.removeControlChannel(workerId)
-                asyncRPCClient.outputGateway.removeControlChannel(workerId)
-                gracefulStop(actorRef, ScalaDuration(5, TimeUnit.SECONDS)).asTwitter()
-              }
-          }.toSeq
+          Future.collect(gracefulStopRequests).unit
+        }
+        .within(killTimeout)
 
-        Future.collect(gracefulStops).unit
-      }
-
-    // 3. Log whether the kills were successful
-    gracefulStopRequests.transform {
+    // 3. Clean up only after graceful termination succeeds, and only on the coordinator's own
+    // thread
+    terminationAttempt.transform {
       case Return(_) =>
         logger.debug(s"Region ${region.id.id} successfully terminated.")
-        regionExecution.getAllOperatorExecutions.foreach {
-          case (_, opExec) =>
-            opExec.getWorkerIds.foreach { workerId =>
-              opExec.getWorkerExecution(workerId).forceTerminate()
-            }
+        val allWorkerIds = regionExecution.getAllOperatorExecutions.toSeq.flatMap {
+          case (_, opExec) => opExec.getWorkerIds
         }
-        Future.Unit // propagate success
+        val cleanupPromise = Promise[Unit]()
+        actorService.self ! Coordinator.CleanupWorkerChannels(
+          allWorkerIds,
+          forceTerminateWorkers = () =>
+            regionExecution.getAllOperatorExecutions.foreach {
+              case (_, opExec) =>
+                opExec.getWorkerIds.foreach { workerId =>
+                  opExec.getWorkerExecution(workerId).forceTerminate()
+                }
+            },
+          cleanupPromise
+        )
+        cleanupPromise
       case Throw(err) =>
         logger.warn(s"Error when terminating region ${region.id}.")
         Future.exception(err) // propagate failure
@@ -535,6 +559,17 @@ class RegionExecutionManager(
     )
   }
 
+  /**
+    * Tags a failed worker RPC with the worker it targeted, so the `FatalError` surfaced for a
+    * region that cannot be launched can point at the failing operator/worker.
+    */
+  private def attributeFailureTo[T](workerId: ActorVirtualIdentity)(rpc: Future[T]): Future[T] =
+    rpc.rescue {
+      case err: WorkflowRuntimeException if err.relatedWorkerId.isDefined => Future.exception(err)
+      case err =>
+        Future.exception(new WorkflowRuntimeException(err.getMessage, err, Some(workerId)))
+    }
+
   private def initExecutors(
       operators: Set[PhysicalOp],
       resourceConfig: ResourceConfig
@@ -549,14 +584,16 @@ class RegionExecutionManager(
             val workerConfigs = resourceConfig.operatorConfigs(physicalOp.id).workerConfigs
             val opExecInitInfo = physicalOp.executableOpExecInitInfo
             workerConfigs.map(_.workerId).map { workerId =>
-              asyncRPCClient.workerInterface.initializeExecutor(
-                InitializeExecutorRequest(
-                  workerConfigs.length,
-                  opExecInitInfo,
-                  physicalOp.isSourceOperator,
-                  loopStartPortUris
-                ),
-                asyncRPCClient.mkContext(workerId)
+              attributeFailureTo(workerId)(
+                asyncRPCClient.workerInterface.initializeExecutor(
+                  InitializeExecutorRequest(
+                    workerConfigs.length,
+                    opExecInitInfo,
+                    physicalOp.isSourceOperator,
+                    loopStartPortUris
+                  ),
+                  asyncRPCClient.mkContext(workerId)
+                )
               )
             }
           })
@@ -635,15 +672,17 @@ class RegionExecutionManager(
           case (globalPortId, (storageUris, partitionings, schema)) =>
             resourceConfig.operatorConfigs(globalPortId.opId).workerConfigs.map(_.workerId).map {
               workerId =>
-                asyncRPCClient.workerInterface.assignPort(
-                  AssignPortRequest(
-                    globalPortId.portId,
-                    globalPortId.input,
-                    schema.toRawSchema,
-                    storageUris,
-                    partitionings
-                  ),
-                  asyncRPCClient.mkContext(workerId)
+                attributeFailureTo(workerId)(
+                  asyncRPCClient.workerInterface.assignPort(
+                    AssignPortRequest(
+                      globalPortId.portId,
+                      globalPortId.input,
+                      schema.toRawSchema,
+                      storageUris,
+                      partitionings
+                    ),
+                    asyncRPCClient.mkContext(workerId)
+                  )
                 )
             }
         }
@@ -664,7 +703,8 @@ class RegionExecutionManager(
         asyncRPCClient.sendToClient(
           OperatorPortResultUriAvailable(
             outputPortId,
-            VFSURIFactory.resultURI(outputCfg.storageURIBase)
+            VFSURIFactory.resultURI(outputCfg.storageURIBase),
+            region.getOperator(outputPortId.opId).outputPorts(outputPortId.portId)._1.mode
           )
         )
       case _ =>
@@ -697,8 +737,10 @@ class RegionExecutionManager(
             workflowExecution.getRegionExecution(region.id).getOperatorExecution(opId).getWorkerIds
           )
           .map { workerId =>
-            asyncRPCClient.workerInterface
-              .openExecutor(EmptyRequest(), asyncRPCClient.mkContext(workerId))
+            attributeFailureTo(workerId)(
+              asyncRPCClient.workerInterface
+                .openExecutor(EmptyRequest(), asyncRPCClient.mkContext(workerId))
+            )
           }
           .toSeq
       )
@@ -727,18 +769,19 @@ class RegionExecutionManager(
             .getOperatorExecution(opId)
             .getWorkerIds
             .map { workerId =>
-              asyncRPCClient.workerInterface
-                .startWorker(EmptyRequest(), asyncRPCClient.mkContext(workerId))
-                .map(resp =>
-                  // Update worker state, ordered by the worker's logical state version
-                  // (not arrival time) so this RUNNING snapshot cannot clobber a later
-                  // COMPLETED if the response arrives after the worker has finished.
-                  workflowExecution
-                    .getRegionExecution(region.id)
-                    .getOperatorExecution(opId)
-                    .getWorkerExecution(workerId)
-                    .updateState(resp.stateVersion, resp.state)
-                )
+              attributeFailureTo(workerId)(
+                asyncRPCClient.workerInterface
+                  .startWorker(EmptyRequest(), asyncRPCClient.mkContext(workerId))
+              ).map(resp =>
+                // Update worker state, ordered by the worker's logical state version
+                // (not arrival time) so this RUNNING snapshot cannot clobber a later
+                // COMPLETED if the response arrives after the worker has finished.
+                workflowExecution
+                  .getRegionExecution(region.id)
+                  .getOperatorExecution(opId)
+                  .getWorkerExecution(workerId)
+                  .updateState(resp.stateVersion, resp.state)
+              )
             }
         }
         .toSeq
@@ -775,19 +818,15 @@ class RegionExecutionManager(
         // (The inner LoopEnd of a nested loop additionally drops its output
         // once per outer iteration on the Python worker side in
         // MainLoop._process_state_frame, which is orthogonal to this.)
-        val reuseStorage =
-          region
-            .getOperator(outputPortId.opId)
-            .outputPorts(outputPortId.portId)
-            ._1
-            .reuseStorage
+        val outputPort = region.getOperator(outputPortId.opId).outputPorts(outputPortId.portId)._1
+        val reuseStorage = outputPort.reuseStorage
         Seq((resultURI, schema), (stateURI, State.schema)).foreach {
           case (uri, sch) =>
             DocumentFactory.createOrReuseDocument(uri, sch, reuseStorage)
         }
         if (!isRestart) {
           asyncRPCClient.sendToClient(
-            OperatorPortResultUriAvailable(outputPortId, resultURI)
+            OperatorPortResultUriAvailable(outputPortId, resultURI, outputPort.mode)
           )
         }
     }

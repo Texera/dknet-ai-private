@@ -62,8 +62,11 @@ function isWorkspaceViewOf(url: string, wid: number | undefined): boolean {
  * Both views ask this as they are destroyed, and both must answer it the same way: the session
  * below them -- the shared document and the co-editing room it holds, the computing unit
  * connection, the execution state -- belongs to the workflow, not to either view. Moving between
- * the views hands it over; leaving the pair drops it. No navigation in flight means the browser
- * is unloading the page, which is leaving.
+ * the views hands it over; leaving the pair drops it. No navigation in flight means the view is
+ * being destroyed for some reason other than routing, and so has no successor to hand to, which
+ * counts as leaving. Unloading the page is not one of those: since #8600 neither view tears down
+ * on `beforeunload` at all, precisely so a document restored from the back/forward cache still
+ * has the session it was left with.
  *
  * `wid` is the workflow the caller is actually holding open, not the one in its route: a workflow
  * created by the first autosave has no id in the route it was opened with.
@@ -87,6 +90,7 @@ export const ADMIN = "/admin";
 export const ADMIN_USER = `${ADMIN}/user`;
 export const ADMIN_GMAIL = `${ADMIN}/gmail`;
 export const ADMIN_EXECUTION = `${ADMIN}/execution`;
+export const ADMIN_COMPUTING_UNIT = `${ADMIN}/compute`;
 export const ADMIN_SETTINGS = `${ADMIN}/settings`;
 export const ADMIN_CU_IMAGE = `${ADMIN}/cu-image`;
 

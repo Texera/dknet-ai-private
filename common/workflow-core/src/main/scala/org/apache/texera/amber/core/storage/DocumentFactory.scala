@@ -36,6 +36,13 @@ import org.apache.iceberg.{Schema => IcebergSchema}
 
 import java.net.URI
 
+/**
+  * Signals that a URI addresses a document with no storage behind it, as one whose table was
+  * deleted. A distinct type so callers can tell it from a document that could not be opened. It
+  * is an `IllegalArgumentException` because `openDocument` has always thrown one here.
+  */
+class DocumentNotFoundException(message: String) extends IllegalArgumentException(message)
+
 object DocumentFactory {
 
   val ICEBERG = "iceberg"
@@ -203,7 +210,7 @@ object DocumentFactory {
             // Naming the URI matters: this is what a reader sees when an execution's result
             // table is missing or was left incomplete, and without it there is no way to tell
             // which operator's storage it was.
-            throw new IllegalArgumentException(
+            throw new DocumentNotFoundException(
               s"No storage is found for the given URI: $uri " +
                 s"(warehouse=$warehouse, namespace=$namespace, table=$storageKey)"
             )

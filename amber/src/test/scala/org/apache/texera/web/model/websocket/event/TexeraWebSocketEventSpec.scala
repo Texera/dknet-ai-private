@@ -73,7 +73,7 @@ import java.time.Instant
   * Its `TexeraWebsocketEventTypeMap` keys include `HeartBeatResponse`,
   * `WorkflowStateEvent`, `OperatorStatisticsUpdateEvent`, `WebResultUpdateEvent`,
   * `WorkflowErrorEvent`, `ConsoleUpdateEvent`, `PaginatedResultEvent`,
-  * `CacheStatusUpdateEvent`, `PythonExpressionEvaluateResponse`,
+  * `PythonExpressionEvaluateResponse`,
   * `WorkerAssignmentUpdateEvent`, `ModifyLogicResponse`, `ModifyLogicCompletedEvent`,
   * `ExecutionDurationUpdateEvent`, `ClusterStatusUpdateEvent`, `RegionUpdateEvent` and
   * `RegionStateEvent`. Renaming a Scala event class compiles fine on both sides and
@@ -123,12 +123,15 @@ class TexeraWebSocketEventSpec extends AnyFlatSpec with Matchers {
     numWorkers = 17L,
     aggregatedDataProcessingTime = 18L,
     aggregatedControlProcessingTime = 19L,
-    aggregatedIdleTime = 20L
+    aggregatedIdleTime = 20L,
+    // Non-default on purpose: the symmetric round trip below only pins this
+    // field on the wire if a drop would change the value read back.
+    reusedFromCache = true
   )
 
   private val resultRow = objectMapper.createObjectNode().put("city", "Irvine")
 
-  /** The 11 events that ARE in `@JsonSubTypes`, one instance each. */
+  /** The events that ARE in `@JsonSubTypes`, one instance each. */
   private val registeredEvents: List[(String, TexeraWebSocketEvent)] = List(
     "HeartBeatResponse" -> HeartBeatResponse(),
     "WorkflowErrorEvent" -> WorkflowErrorEvent(Seq(fatalError)),
@@ -139,13 +142,14 @@ class TexeraWebSocketEventSpec extends AnyFlatSpec with Matchers {
       Map("op-page" -> Map("city" -> Map[String, Any]("distinct" -> 2)))
     ),
     "ConsoleUpdateEvent" -> ConsoleUpdateEvent("op-console", Seq(consoleMessage)),
-    "CacheStatusUpdateEvent" -> CacheStatusUpdateEvent(Map("op-cache" -> "cache valid")),
     "PaginatedResultEvent" -> PaginatedResultEvent(
       "req-1",
       "op-2",
       3,
       List(resultRow),
-      List(new Attribute("city", AttributeType.STRING))
+      List(new Attribute("city", AttributeType.STRING)),
+      1,
+      40
     ),
     "PythonExpressionEvaluateResponse" -> PythonExpressionEvaluateResponse(
       "len(tuple_)",
@@ -155,7 +159,13 @@ class TexeraWebSocketEventSpec extends AnyFlatSpec with Matchers {
       "op-assign",
       Seq("worker-9", "worker-10")
     ),
-    "ModifyLogicResponse" -> ModifyLogicResponse("op-modify", isValid = false, "error-11")
+    "ModifyLogicResponse" -> ModifyLogicResponse("op-modify", isValid = false, "error-11"),
+    // Fork (dknet): public-CU run queue and the result cache.
+    "WorkflowQueueStatusEvent" -> WorkflowQueueStatusEvent(queued = true, position = 2, queueLength = 3),
+    "CacheUsageUpdateEvent" -> CacheUsageUpdateEvent(
+      List(CachedPortUsage("port-12", "op-12", "main", 0, internal = false, "hash-12", Some(12L), Some(13L)))
+    ),
+    "CacheEntryUpdateEvent" -> CacheEntryUpdateEvent("port-14", "hash-14", Some(14L), 15L)
   )
 
   /**
@@ -185,11 +195,14 @@ class TexeraWebSocketEventSpec extends AnyFlatSpec with Matchers {
     "OperatorStatisticsUpdateEvent",
     "WebResultUpdateEvent",
     "ConsoleUpdateEvent",
-    "CacheStatusUpdateEvent",
     "PaginatedResultEvent",
     "PythonExpressionEvaluateResponse",
     "WorkerAssignmentUpdateEvent",
-    "ModifyLogicResponse"
+    "ModifyLogicResponse",
+    // Fork (dknet): public-CU run queue and the result cache.
+    "WorkflowQueueStatusEvent",
+    "CacheUsageUpdateEvent",
+    "CacheEntryUpdateEvent"
   )
 
   "TexeraWebSocketEvent @JsonSubTypes" should
@@ -244,7 +257,6 @@ class TexeraWebSocketEventSpec extends AnyFlatSpec with Matchers {
       "HeartBeatResponse",
       "WorkflowStateEvent",
       "OperatorStatisticsUpdateEvent",
-      "CacheStatusUpdateEvent",
       "PaginatedResultEvent",
       "PythonExpressionEvaluateResponse",
       "WorkerAssignmentUpdateEvent",
