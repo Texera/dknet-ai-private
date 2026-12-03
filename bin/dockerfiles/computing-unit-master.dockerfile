@@ -225,6 +225,7 @@ RUN if [ "$WITH_R_SUPPORT" = "true" ]; then \
                     remotes::install_version('MASS', version = '7.3-60', upgrade = 'never', repos = 'https://cran.r-project.org'); \
                     remotes::install_version('SeuratObject', version = '5.0.2', repos = 'https://cran.r-project.org'); \
                     remotes::install_version('scSorter', version = '0.0.2', upgrade = 'never', repos = 'https://cran.r-project.org'); \
+                    remotes::install_version('rsvd', version = '1.0.5', upgrade = 'never', repos = 'https://cran.r-project.org'); \
                     BiocManager::install(c('SingleCellExperiment', 'scDblFinder', 'glmGamPoi'), \
                       Ncpus = parallel::detectCores())" ; \
     fi
@@ -240,6 +241,32 @@ RUN if [ "$WITH_R_SUPPORT" = "true" ]; then \
                       Ncpus = parallel::detectCores()); \
                     install.packages('openxlsx', Ncpus = parallel::detectCores())" ; \
     fi
+
+# Pins that must land after every BiocManager call above: the scDblFinder install
+# runs with BiocManager's default update=TRUE, which upgrades CRAN packages already
+# installed, so a pin placed earlier would be overwritten.
+#   - irlba 2.4.x calls its C-level check on scale=NULL, which crashes on R < 4.4
+#     ("LENGTH or similar applied to NULL object") and breaks RunPCA and scDblFinder.
+#   - xgboost is pinned to the version scDblFinder 1.16 was validated against; it
+#     already warns that its argument style will become an error in a later release.
+#   - glmGamPoi 1.14 asks for C++11, but RcppArmadillo 15 needs C++14 (same fix as
+#     harmony above). SCTransform v2 uses it.
+RUN if [ "$WITH_R_SUPPORT" = "true" ]; then \
+        Rscript -e "options(repos = c(CRAN = 'https://cran.r-project.org')); \
+                    remotes::install_version('irlba', version = '2.3.5.1', upgrade = 'never', repos = 'https://cran.r-project.org'); \
+                    remotes::install_version('xgboost', version = '3.2.1.1', upgrade = 'never', repos = 'https://cran.r-project.org', \
+                      Ncpus = parallel::detectCores()); \
+                    dir.create('~/.R', showWarnings = FALSE); \
+                    writeLines('CXX11STD = -std=gnu++14', '~/.R/Makevars'); \
+                    BiocManager::install('glmGamPoi', update = FALSE, ask = FALSE, Ncpus = parallel::detectCores()); \
+                    file.remove('~/.R/Makevars')" ; \
+    fi
+
+# install.packages/BiocManager only warn when a package can't be installed, and a
+# package can install yet crash on R 4.3 (irlba 2.4.x did). Run the calls the
+# operators make and fail the build if any package is missing or broken.
+COPY bin/dockerfiles/r-smoke-test.R /tmp/r-smoke-test.R
+RUN if [ "$WITH_R_SUPPORT" = "true" ]; then Rscript /tmp/r-smoke-test.R; fi && rm -f /tmp/r-smoke-test.R
 
 # CLI tools the pipelines call: samtools (depth/index), bedtools (genomecov->Wig),
 # sra-toolkit (fasterq-dump/prefetch), FastQC (pulls a JRE dep; the temurin JDK
