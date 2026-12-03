@@ -400,11 +400,10 @@ texera:
   imageTag: dknet-alphafold3
 ```
 
-Two images the chart references are **not** published because this repository contains no
-dockerfile or source for them: `texera-example-data-loader` (`exampleDataLoader.enabled`) and
-`texera/chat-assistant-service` (`chatAssistantService.enabled`). Both are on by default in
-`values.yaml`; turn them off, or expect ImagePullBackOff. Note also that chat-assistant's companion
-Service template is an empty comment, so even a working image would leave the Deployment orphaned.
+One image the chart references is **not** published because this repository contains no
+dockerfile or source for it: `texera-example-data-loader` (`exampleDataLoader.enabled`). Turn it
+off, or expect ImagePullBackOff. (The old multi-agent chat assistant, `chatAssistantService`, has
+been removed from the chart and the frontend.)
 
 ### The AlphaFold 3 image
 

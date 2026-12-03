@@ -198,7 +198,6 @@ import { DirectoryPathInputComponent } from "./workspace/component/directory-pat
 import { DirectorySelectionComponent } from "./workspace/component/directory-selection/directory-selection.component";
 import { InlineCodePanelComponent } from "./workspace/component/inline-code-panel/inline-code-panel.component";
 import { CachePanelComponent } from "./workspace/component/left-panel/cache-panel/cache-panel.component";
-import { ChatAssistantMultiAgentComponent } from "./workspace/component/left-panel/chat-assistant-multi-agent/chat-assistant-multi-agent.component";
 import { UserVenvComponent } from "./dashboard/component/user/user-venv/user-venv.component";
 import { JupyterPanelService } from "./workspace/service/jupyter-panel/jupyter-panel.service";
 
@@ -216,7 +215,6 @@ registerLocaleData(en);
     DashboardComponent,
     InlineCodePanelComponent,
     CachePanelComponent,
-    ChatAssistantMultiAgentComponent,
   ],
   imports: [
     BrowserModule,

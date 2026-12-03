@@ -59,10 +59,6 @@ mounter:
 exampleDataLoader:
   # No in-tree dockerfile, so the image does not exist under texera-local.
   enabled: false
-chatAssistantService:
-  # No dockerfile and no source in this repository, and its Service template is an
-  # empty comment, so the Deployment is orphaned even when the image resolves.
-  enabled: false
 cloudmapper:
   # Needs AWS credentials, an SSH key and a `local-storage` class. Already the
   # default, restated here because it is the loudest failure on a laptop.

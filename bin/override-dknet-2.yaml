@@ -89,9 +89,6 @@ storage:
 exampleDataLoader:
   enabled: false
 
-chatAssistantService:
-  enabled: false
-
 metrics-server:
   enabled: false
 

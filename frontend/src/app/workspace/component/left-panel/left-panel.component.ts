@@ -31,7 +31,6 @@ import { SettingsComponent } from "./settings/settings.component";
 import { calculateTotalTranslate3d } from "../../../common/util/panel-dock";
 import { PanelService } from "../../service/panel/panel.service";
 import { GuiConfigService } from "../../../common/service/gui-config.service";
-import { ChatAssistantMultiAgentComponent } from "./chat-assistant-multi-agent/chat-assistant-multi-agent.component";
 import { NzMenuDirective, NzMenuItemComponent, NzMenuDividerDirective } from "ng-zorro-antd/menu";
 import { NgClass, NgIf, NgFor, NgComponentOutlet } from "@angular/common";
 import { ɵNzTransitionPatchDirective } from "ng-zorro-antd/core/transition-patch";
@@ -100,12 +99,6 @@ export class LeftPanelComponent implements OnDestroy, OnInit, AfterViewInit {
       title: "Time Travel",
       icon: "clock-circle",
       enabled: false,
-    },
-    {
-      component: ChatAssistantMultiAgentComponent,
-      title: "Chat Assistant (Multi-agent)",
-      icon: "robot",
-      enabled: true,
     },
   ];
 

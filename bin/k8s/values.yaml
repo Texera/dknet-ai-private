@@ -426,16 +426,6 @@ resultService:
 cloudmapper:
   enabled: false
 
-chatAssistantService:
-  enabled: true
-  name: chat-assistant-service
-  numOfPods: 1
-  imageName: texera/chat-assistant-service:cluster   # <─ use the cluster tag
-  service:
-    type: ClusterIP
-    port: 8001
-  apiKey: ""
-
 accessControlService:
   name: access-control-service
   numOfPods: 1
