@@ -1,0 +1,204 @@
+# -------------------------------------------------------------------
+# dknet-2 (texera.dknet-ai.org) override for the Texera Helm chart.
+# Secrets live in bin/override-dknet-2.secrets.yaml, which is gitignored and kept
+# only on the deploy host. Always pass both files, the secrets file last:
+#   helm upgrade texera ./bin/k8s -n texera \
+#     -f bin/override-dknet-2.yaml -f bin/override-dknet-2.secrets.yaml
+# Without the secrets file, helm would reset the database, MinIO and LakeFS
+# credentials, the JWT secret and every texeraEnvVars entry to chart defaults.
+#
+# Live images drift from texera.imageTag below (they are rolled out with kubectl);
+# see DEPLOY-RUNBOOK.md before running helm upgrade.
+# -------------------------------------------------------------------
+
+# Registry and tag for all Texera services (chart builds image as registry/imageName:tag)
+texera:
+  imageRegistry: texera
+  imageTag: dknet-alphafold3-fixes
+
+persistence:
+  removeAfterUninstall: false
+
+# -------------------------------------------------------------------
+# Core Infrastructure (Postgres & MinIO)
+# -------------------------------------------------------------------
+# Postgres: same image as current hub on server (groonga/pgroonga:hub-deployment-amd64)
+postgresql:
+  image:
+    repository: texera/postgres17-pgroonga
+    tag: hub-deployment-amd64
+    debug: true
+  auth:
+    # postgresPassword: in override-dknet-2.secrets.yaml
+  primary:
+    # Allow long crash recovery on NFS (postgres can take 5–15 min after "database system was interrupted")
+    livenessProbe:
+      initialDelaySeconds: 600
+      periodSeconds: 15
+      failureThreshold: 40
+    readinessProbe:
+      initialDelaySeconds: 600
+      periodSeconds: 15
+      failureThreshold: 40
+    resources:
+      requests:
+        cpu: "2"
+        memory: "32Gi"
+    extendedConfiguration: |
+      max_connections = 300
+    persistence:
+      size: 50Gi
+      storageClass: "local-storage"
+
+minio:
+  enabled: true
+  gateway:
+    enabled: true
+    hostname: "minio-admin.texera.dknet-ai.org"
+  auth:
+    rootUser: texera_minio
+    # rootPassword: in override-dknet-2.secrets.yaml
+  service:
+    type: ClusterIP
+  persistence:
+    size: 1Ti
+    storageClass: "local-storage"
+  resources:
+    requests:
+      cpu: "2"
+      memory: "32Gi"
+
+# The chart replaced MinIO with RustFS upstream. This deployment keeps MinIO,
+# so RustFS stays off and storage.s3 points the services at it.
+rustfs:
+  enabled: false
+
+storage:
+  s3:
+    endpoint: http://texera-minio:9000
+    region: us-west-2
+    accessKeyId: texera_minio
+    # secretAccessKey: in override-dknet-2.secrets.yaml
+
+# lakefs: secrets, auth and lakefsConfig (which embeds the MinIO key) are all in
+# override-dknet-2.secrets.yaml.
+
+# -------------------------------------------------------------------
+# Application (replicas & images)
+# -------------------------------------------------------------------
+exampleDataLoader:
+  enabled: false
+
+chatAssistantService:
+  enabled: false
+
+metrics-server:
+  enabled: false
+
+# CloudMapper was ungated plain YAML in the deployed chart; the merge put it behind
+# this flag (MERGE_DOC 6.2), default false. This server runs CloudMapper, so without
+# this the upgrade would DELETE the running cloudmapper Deployment and its PVC.
+cloudmapper:
+  enabled: true
+
+# New in this merge. The admin page + validation Jobs are cheap; prepull is not --
+# it places every ready image on every node, costing node disk (MERGE_DOC 3.2).
+# Start with prepull off; turn it on once image sizes here are understood.
+curatedImages:
+  enabled: true
+  prepull:
+    enabled: false
+
+# Model/dataset mounting gives every computing-unit pod a hostPath volume, which the
+# baseline/restricted Pod Security Standards forbid -- on a namespace enforcing either,
+# EVERY CU pod is rejected (MERGE_DOC 3.4). Left off until the pool namespace's PSS
+# labels are checked. The AlphaFold msa_search UDF needs this on.
+mounter:
+  enabled: true
+  # geesefs keeps only --memory-limit in RAM and writes nothing to disk by default, so every
+  # fold re-streams ~326 GB of AlphaFold databases from MinIO at ~150 MB/s. Measured here:
+  # re-reading the same bytes through a mount gives no speedup at all (179 -> 137 -> 124 MB/s)
+  # while the identical file on local disk reads at 12.4 GB/s. Cache on /srv/disk00, which has
+  # the room -- /var, where hostMountRoot lives, has only ~45 GB free.
+  cacheRoot: /srv/disk00/texera-mount-cache
+
+webserver:
+  numOfPods: 1
+
+workflowComputingUnitManager:
+  numOfPods: 1
+
+workflowCompilingService:
+  numOfPods: 1
+
+fileService:
+  numOfPods: 1
+
+configService:
+  numOfPods: 1
+
+accessControlService:
+  numOfPods: 1
+
+workflowComputingUnitPool:
+  maxRequestedResources:
+    cpu: 400
+    memory: 2000Gi
+    # Still caps the flat pool, which after the MIG split is only kiwi2's A40.
+    nvidiaGpu: 4
+    # dknet-2's cards are exposed per model via MIG full-card profiles, and a quota on
+    # requests.nvidia.com/gpu does NOT cover them -- each needs its own cap or the pool's
+    # GPU use is unbounded. 1x H100 + 3x H200.
+    gpuResources:
+      nvidia.com/mig-7g.80gb: 1
+      nvidia.com/mig-7g.141gb: 3
+  userStorage:
+    enabled: true
+    storageClass: bodleian-dknet-2
+    size: 500Gi
+    mountPath: /user-data
+    allowedUids: "2,3,9,16"  # empty = all users; e.g. "9" or "9,12,15" to restrict
+
+pythonLanguageServer:
+  replicaCount: 1
+  image: kunwp1/pylsp:dknet-deployment-amd64
+  # The image tag is reused across rebuilds, so an unset policy (which k8s resolves
+  # to IfNotPresent for a non-:latest tag) would keep serving the cached old image.
+  imagePullPolicy: Always
+
+agentService:
+    enabled: true
+    numOfPods: 1
+    env:
+      # llmApiKey: in override-dknet-2.secrets.yaml
+
+litellm:
+    enabled: true
+    image: ghcr.io/berriai/litellm:main-stable
+    numOfPods: 1
+    # masterKey: in override-dknet-2.secrets.yaml
+    # providerApiKeys: in override-dknet-2.secrets.yaml
+    config: |
+      litellm_settings:
+        drop_params: true
+      model_list:
+        - model_name: claude-haiku-4.5
+          litellm_params:
+            model: claude-haiku-4-5-20251001
+            api_key: "os.environ/ANTHROPIC_API_KEY"
+
+# -------------------------------------------------------------------
+# Environment variables (hub.texera.io production)
+# -------------------------------------------------------------------
+# texeraEnvVars: in override-dknet-2.secrets.yaml. It is a list, and helm replaces
+# lists instead of merging them, so the whole list (secret and non-secret entries)
+# lives there.
+
+# -------------------------------------------------------------------
+# Envoy Gateway (replaces ingress-nginx / ingressPaths)
+# Main app: hub.texera.io; MinIO: minio-admin.texera.io (via minio.gateway above)
+# -------------------------------------------------------------------
+gatewayConfig:
+  hostname: "texera.dknet-ai.org"
+  issuer: "letsencrypt-prod"
+  issuerKind: "ClusterIssuer"

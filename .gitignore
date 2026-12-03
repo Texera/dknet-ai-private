@@ -153,3 +153,4 @@ mcp-service/dist/
 
 # Ignoring local Claude Code artifacts (settings, worktrees, scratch)
 .claude/
+bin/override-dknet-2.secrets.yaml

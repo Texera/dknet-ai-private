@@ -37,7 +37,7 @@ Singularity route that produced the backup:
 
     export PATH=/pkg/singularity/3.8.3/bin:$PATH
     export SINGULARITY_CACHEDIR=/scratch/arisheh-sing-cache
-    export SINGULARITYENV_PGPASSWORD='<postgresql.auth.postgresPassword from the override>'
+    export SINGULARITYENV_PGPASSWORD='<postgresql.auth.postgresPassword from bin/override-dknet-2.secrets.yaml>'
 
     singularity exec docker://postgres:17-alpine psql -h 10.42.0.10 -U postgres -d texera_db <<'SQL'
     SET search_path TO texera_db;
@@ -62,8 +62,8 @@ Verify:
 
     cd /deployment/dknet-ai-private
     helm dependency build ./bin/k8s            # already done
-    helm diff upgrade texera ./bin/k8s -n texera -f bin/override-dknet-2.yaml   # if the plugin is installed
-    helm upgrade texera ./bin/k8s -n texera -f bin/override-dknet-2.yaml
+    helm diff upgrade texera ./bin/k8s -n texera -f bin/override-dknet-2.yaml -f bin/override-dknet-2.secrets.yaml   # if the plugin is installed
+    helm upgrade texera ./bin/k8s -n texera -f bin/override-dknet-2.yaml -f bin/override-dknet-2.secrets.yaml
 
 Do **not** pass `--wait` (MERGE_DOC §8): optional components are disabled rather
 than removed, so a wait can hang on them.
