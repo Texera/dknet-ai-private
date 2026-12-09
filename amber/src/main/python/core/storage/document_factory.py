@@ -29,6 +29,7 @@ from core.storage.iceberg.iceberg_utils import (
     amber_schema_to_iceberg_schema,
     amber_tuples_to_arrow_table,
     arrow_table_to_amber_tuples,
+    iceberg_schema_to_amber_schema,
     load_table_metadata,
 )
 from core.storage.model.virtual_document import VirtualDocument
@@ -160,7 +161,10 @@ class DocumentFactory:
                     f"(warehouse={warehouse}, namespace={namespace}, table={storage_key})"
                 )
 
-            amber_schema = Schema(table.schema().as_arrow())
+            # Decode the stored field names: LARGE_BINARY columns are stored as
+            # `<name>__texera_large_binary_ptr`, while the tuples read back from
+            # the table (arrow_table_to_amber_tuples) use the plain name.
+            amber_schema = iceberg_schema_to_amber_schema(table.schema())
 
             document = IcebergDocument(
                 namespace,

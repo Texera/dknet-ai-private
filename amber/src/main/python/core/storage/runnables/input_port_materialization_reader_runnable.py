@@ -234,7 +234,9 @@ class InputPortMaterializationReaderRunnable(Runnable, Stoppable):
         return DataFrame(
             frame=Table.from_pydict(
                 {
-                    name: [t[name] for t in tuples]
+                    # Same serialization as OutputManager: LARGE_BINARY values
+                    # are largebinary objects and must go to Arrow as URIs.
+                    name: [t.get_serialized_field(name) for t in tuples]
                     for name in self.tuple_schema.get_attr_names()
                 },
                 schema=self.tuple_schema.as_arrow_schema(),

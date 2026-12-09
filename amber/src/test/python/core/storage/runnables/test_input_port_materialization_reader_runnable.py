@@ -23,6 +23,7 @@ from loguru import logger
 from core.models import DataFrame, State, StateFrame, Tuple
 from core.models.internal_queue import DataElement, ECMElement
 from core.models.schema import Schema
+from core.models.type.large_binary import largebinary
 from core.storage.runnables.input_port_materialization_reader_runnable import (
     InputPortMaterializationReaderRunnable,
 )
@@ -205,6 +206,20 @@ class TestTupleToBatchWithFilter:
 
         assert frame.frame.column_names == ["x", "y"]
         assert frame.frame.to_pydict() == {"x": [1, 2], "y": ["a", "b"]}
+        assert frame.frame.schema == schema.as_arrow_schema()
+
+    def test_tuples_to_data_frame_serializes_large_binary_to_its_uri(self, me):
+        # Regression: replaying a cached port with a LARGE_BINARY column put
+        # the largebinary objects into arrow as-is ("Expected bytes, got a
+        # 'largebinary' object"). It must send the URI, as OutputManager does.
+        schema = Schema(raw_schema={"path": "STRING", "object": "LARGE_BINARY"})
+        reader = _build_reader(me, schema=schema)
+        uri = "s3://texera-large-binaries/objects/1/abc"
+        tup = Tuple({"path": "p", "object": largebinary(uri)}, schema=schema)
+
+        frame = reader.tuples_to_data_frame([tup])
+
+        assert frame.frame.to_pydict() == {"path": ["p"], "object": [uri]}
         assert frame.frame.schema == schema.as_arrow_schema()
 
 

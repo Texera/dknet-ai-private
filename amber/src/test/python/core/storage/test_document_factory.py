@@ -19,9 +19,13 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
 
 import pytest
+from pyiceberg.schema import Schema as IcebergSchema
+from pyiceberg.types import NestedField, StringType
 
 from core.models import Schema
+from core.models.schema.attribute_type import AttributeType
 from core.storage.document_factory import DocumentFactory
+from core.storage.iceberg.iceberg_utils import LARGE_BINARY_FIELD_SUFFIX
 from core.storage.storage_config import StorageConfig
 from core.storage.vfs_uri_factory import VFSResourceType, VFSUriComponents
 
@@ -132,7 +136,7 @@ def test_create_document_rejects_non_vfs_scheme(schema):
 
 
 @patch("core.storage.document_factory.IcebergDocument")
-@patch("core.storage.document_factory.Schema")
+@patch("core.storage.document_factory.iceberg_schema_to_amber_schema")
 @patch("core.storage.document_factory.load_table_metadata")
 @patch("core.storage.document_factory.IcebergCatalogInstance")
 @patch("core.storage.document_factory.VFSURIFactory")
@@ -195,6 +199,35 @@ class TestOpenDocumentNamespaceRouting:
         with pytest.raises(ValueError, match="No storage is found"):
             DocumentFactory.open_document(VFS_URI)
 
+
+
+@patch("core.storage.document_factory.IcebergDocument")
+@patch("core.storage.document_factory.load_table_metadata")
+@patch("core.storage.document_factory.IcebergCatalogInstance")
+@patch("core.storage.document_factory.VFSURIFactory")
+def test_open_document_decodes_large_binary_field_names(
+    mock_vfs, _icb, mock_load, _doc
+):
+    # Regression: the returned schema kept the stored name
+    # `object__texera_large_binary_ptr` while the tuples read back from the
+    # table carry `object`, so InputPortMaterializationReaderRunnable raised
+    # KeyError on any cached/materialized input with a LARGE_BINARY column.
+    mock_vfs.VFS_FILE_URI_SCHEME = "vfs"
+    mock_vfs.decode_uri.side_effect = _decode_returning(VFSResourceType.RESULT)
+    table = MagicMock()
+    table.schema.return_value = IcebergSchema(
+        NestedField(1, "sample_name", StringType(), required=False),
+        NestedField(
+            2, f"object{LARGE_BINARY_FIELD_SUFFIX}", StringType(), required=False
+        ),
+    )
+    mock_load.return_value = table
+
+    _, amber_schema = DocumentFactory.open_document(VFS_URI)
+
+    assert amber_schema.get_attr_names() == ["sample_name", "object"]
+    assert amber_schema.get_attr_type("object") == AttributeType.LARGE_BINARY
+    assert amber_schema.get_attr_type("sample_name") == AttributeType.STRING
 
 def test_open_document_rejects_non_vfs_scheme():
     # See test_create_document_rejects_non_vfs_scheme: the suffix is what
